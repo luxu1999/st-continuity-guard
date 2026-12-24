@@ -1,0 +1,12 @@
+{
+  "display_name": "Continuity Guard · 剧情连续性与防幻觉守护",
+  "loading_order": 25,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "luxu1999",
+  "version": "1.0.0",
+  "homePage": "https://github.com/luxu1999/st-continuity-guard",
+  "auto_update": false
+}

@@ -1,0 +1,262 @@
+/**
+ * st-continuity-guard — Defaults, Schema Normalization & Token Helpers
+ *
+ * Zero runtime dependencies; runs in both Official SillyTavern and Rust-SillyTavern.
+ */
+
+export const SETTINGS_KEY = 'st_continuity_guard';
+export const SLOT_PREFIX = 'st_continuity_guard_';
+export const SCHEMA_VERSION = 1;
+
+export const PROMPT_POSITION = {
+  NONE: -1,
+  IN_PROMPT: 0,
+  IN_CHAT: 1,
+  BEFORE_PROMPT: 2,
+};
+
+export const PROMPT_ROLE = {
+  SYSTEM: 0,
+  USER: 1,
+  ASSISTANT: 2,
+};
+
+export const POSITION_LABELS = {
+  [PROMPT_POSITION.BEFORE_PROMPT]: '主提示词最前 (BEFORE_PROMPT)',
+  [PROMPT_POSITION.IN_PROMPT]: '主提示词后 / 对话前 (IN_PROMPT)',
+  [PROMPT_POSITION.IN_CHAT]: '聊天记录内按深度插入 (IN_CHAT @D)',
+};
+
+export const ROLE_LABELS = {
+  [PROMPT_ROLE.SYSTEM]: 'System',
+  [PROMPT_ROLE.USER]: 'User',
+  [PROMPT_ROLE.ASSISTANT]: 'Assistant',
+};
+
+export const FACT_CATEGORIES = [
+  { id: 'state', label: '时空与在场状态' },
+  { id: 'promise', label: '约定 / 交易 / 规则' },
+  { id: 'character', label: '人物关系与伤势状态' },
+  { id: 'item', label: '关键物品与线索' },
+  { id: 'world', label: '已确立的剧情事实' },
+];
+
+export const DEFAULT_CONTINUITY_PROTOCOL = `[剧情连续性与防幻觉铁律 · Continuity Guard]
+在你构思与撰写本轮回复前，必须严格遵守以下五项约束：
+1. **先查证前文再落笔**：严格对照前文对话历史、世界书与下方「当前选定分支 · 前文事实账本」，精确沿用已确立的时间、地点、在场与不在场人员、人物位置/姿态/伤势/衣物、物品归属与关系进展。
+2. **严禁无中生有（反幻觉红线）**：绝不允许凭空捏造前文与世界书中从未出现过的“历史回忆、昨日约定、莫名出现的道具/信物、临时编造的亲友或隐藏势力、凭空多出或消失的伤势/限制”；也不允许擅自改写、抹除或倒转前文已经发生的事实结果。
+3. **严格以当前生效分支为唯一正史**：仅以当前聊天记录与事实账本中呈现的内容为准；严禁引入未发生过的臆想分支或自相矛盾的设定。
+4. **未知信息克制处理**：若当前互动触及前文和世界书均未交代的细节，优先通过角色自然发问、试探、观察或合理留白处理，绝不能把临时编造的设定伪装成“早已确立的前文事实”。
+5. **落笔前连续性自检**：① 不在场角色不能突然现身插话；② 已交出/毁坏/遗失的物品不能凭空再用；③ 上轮已做出的决定、承诺、情绪低谷或身体状态不可在缺少新事件的情况下凭空重置。`;
+
+export function estimateTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  let cjk = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const code = s.charCodeAt(i);
+    if (
+      (code >= 0x4e00 && code <= 0x9fff) ||
+      (code >= 0x3000 && code <= 0x30ff) ||
+      (code >= 0xff00 && code <= 0xffef)
+    ) {
+      cjk += 1;
+    }
+  }
+  const other = s.length - cjk;
+  return Math.ceil(cjk * 0.68 + other * 0.28);
+}
+
+/** Deterministic 32-bit FNV-1a hex hash for swipe/content provenance tracking. */
+export function fnv1aHash(str) {
+  const s = String(str ?? '');
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < s.length; i += 1) {
+    hash ^= s.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+export function createEmptyChatLedger() {
+  return {
+    /** User-pinned immutable canon facts for this chat (optionally bound to a specific floor+swipe). */
+    pinnedFacts: [],
+    /**
+     * AI-distilled facts tagged with exact provenance:
+     * `{ id, category, text, sourceFloor, sourceSwipeId, sourceHash, updatedAt }`
+     */
+    aiFacts: [],
+    /**
+     * Exact floor provenance covered by `aiFacts`:
+     * `{ [floorIndex]: { swipeId, hash } }`
+     */
+    aiCoveredFloors: {},
+    /**
+     * Per-branch archive keyed by `${floorIndex}:${swipeId}:${hash}` so if a user switches
+     * away from Swipe 10/10 -> 3/10 and later switches back to 10/10, previously distilled facts
+     * for that exact swipe are cleanly isolated and restorable without cross-swipe contamination.
+     */
+    branchArchive: {},
+    lastDistilledAt: null,
+    lastDistilledFloorCount: 0,
+    lastAuditReport: null,
+  };
+}
+
+export function normalizeChatLedger(raw) {
+  const base = createEmptyChatLedger();
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    pinnedFacts: Array.isArray(raw.pinnedFacts)
+      ? raw.pinnedFacts
+          .filter((f) => f && typeof f.text === 'string' && f.text.trim())
+          .map((f, idx) => ({
+            id: String(f.id || `pin_${idx}_${Date.now()}`),
+            category: String(f.category || 'world'),
+            text: String(f.text).trim(),
+            enabled: f.enabled !== false,
+            boundFloor: typeof f.boundFloor === 'number' ? f.boundFloor : null,
+            boundSwipeId: typeof f.boundSwipeId === 'number' ? f.boundSwipeId : null,
+            boundHash: typeof f.boundHash === 'string' ? f.boundHash : null,
+            createdAt: f.createdAt || new Date().toISOString(),
+          }))
+      : [],
+    aiFacts: Array.isArray(raw.aiFacts)
+      ? raw.aiFacts
+          .filter((f) => f && typeof f.text === 'string' && f.text.trim())
+          .map((f, idx) => ({
+            id: String(f.id || `ai_${idx}_${Date.now()}`),
+            category: String(f.category || 'world'),
+            text: String(f.text).trim(),
+            enabled: f.enabled !== false,
+            sourceFloor: typeof f.sourceFloor === 'number' ? f.sourceFloor : null,
+            sourceSwipeId: typeof f.sourceSwipeId === 'number' ? f.sourceSwipeId : null,
+            sourceHash: typeof f.sourceHash === 'string' ? f.sourceHash : null,
+            updatedAt: f.updatedAt || new Date().toISOString(),
+          }))
+      : [],
+    aiCoveredFloors:
+      raw.aiCoveredFloors && typeof raw.aiCoveredFloors === 'object' ? { ...raw.aiCoveredFloors } : {},
+    branchArchive:
+      raw.branchArchive && typeof raw.branchArchive === 'object' ? { ...raw.branchArchive } : {},
+    lastDistilledAt: raw.lastDistilledAt || null,
+    lastDistilledFloorCount: Number(raw.lastDistilledFloorCount) || 0,
+    lastAuditReport: raw.lastAuditReport || null,
+  };
+}
+
+export function createDefaultSettings() {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    enabled: true,
+    protocol: {
+      enabled: true,
+      content: DEFAULT_CONTINUITY_PROTOCOL,
+      position: PROMPT_POSITION.IN_CHAT,
+      depth: 1,
+      role: PROMPT_ROLE.SYSTEM,
+    },
+    ledgerInjection: {
+      enabled: true,
+      position: PROMPT_POSITION.IN_CHAT,
+      depth: 1,
+      role: PROMPT_ROLE.SYSTEM,
+      includeLocalTimeline: true,
+      includeLocalSummaries: true,
+      includeRecentUserDirectives: true,
+      includeAiFacts: true,
+      includePinnedFacts: true,
+      maxLocalSummaries: 8,
+      maxRecentUserDirectives: 6,
+      maxBudgetTokens: 1600,
+    },
+    swipeGuard: {
+      /** When regenerating the tail AI floor, automatically exclude that floor from the injected ledger so rejected text never leaks into the new swipe. */
+      excludeTailOnRegenerate: true,
+      /** Automatically quarantine AI facts whose source floor switched to a different swipe or was edited/deleted. */
+      strictSwipeIsolation: true,
+    },
+    autoDistill: {
+      /** 0 = manual only (zero extra API cost by default). Set e.g. 6 or 10 to auto-distill every N new floors. */
+      everyNFloors: 0,
+    },
+    excludedChatIds: [],
+    chatLedgers: {},
+  };
+}
+
+export function normalizeSettings(raw) {
+  const def = createDefaultSettings();
+  if (!raw || typeof raw !== 'object') return def;
+
+  const chatLedgers = {};
+  if (raw.chatLedgers && typeof raw.chatLedgers === 'object') {
+    for (const [cid, entry] of Object.entries(raw.chatLedgers)) {
+      if (cid) chatLedgers[cid] = normalizeChatLedger(entry);
+    }
+  }
+
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    enabled: raw.enabled !== false,
+    protocol: {
+      enabled: raw.protocol?.enabled !== false,
+      content:
+        typeof raw.protocol?.content === 'string' && raw.protocol.content.trim()
+          ? raw.protocol.content
+          : def.protocol.content,
+      position:
+        typeof raw.protocol?.position === 'number' ? raw.protocol.position : def.protocol.position,
+      depth: Number.isFinite(Number(raw.protocol?.depth))
+        ? Math.max(0, Math.min(99, Number(raw.protocol.depth)))
+        : def.protocol.depth,
+      role: typeof raw.protocol?.role === 'number' ? raw.protocol.role : def.protocol.role,
+    },
+    ledgerInjection: {
+      enabled: raw.ledgerInjection?.enabled !== false,
+      position:
+        typeof raw.ledgerInjection?.position === 'number'
+          ? raw.ledgerInjection.position
+          : def.ledgerInjection.position,
+      depth: Number.isFinite(Number(raw.ledgerInjection?.depth))
+        ? Math.max(0, Math.min(99, Number(raw.ledgerInjection.depth)))
+        : def.ledgerInjection.depth,
+      role:
+        typeof raw.ledgerInjection?.role === 'number'
+          ? raw.ledgerInjection.role
+          : def.ledgerInjection.role,
+      includeLocalTimeline: raw.ledgerInjection?.includeLocalTimeline !== false,
+      includeLocalSummaries: raw.ledgerInjection?.includeLocalSummaries !== false,
+      includeRecentUserDirectives: raw.ledgerInjection?.includeRecentUserDirectives !== false,
+      includeAiFacts: raw.ledgerInjection?.includeAiFacts !== false,
+      includePinnedFacts: raw.ledgerInjection?.includePinnedFacts !== false,
+      maxLocalSummaries: Math.max(
+        1,
+        Math.min(30, Number(raw.ledgerInjection?.maxLocalSummaries) || def.ledgerInjection.maxLocalSummaries),
+      ),
+      maxRecentUserDirectives: Math.max(
+        1,
+        Math.min(
+          20,
+          Number(raw.ledgerInjection?.maxRecentUserDirectives) || def.ledgerInjection.maxRecentUserDirectives,
+        ),
+      ),
+      maxBudgetTokens: Math.max(
+        300,
+        Math.min(8000, Number(raw.ledgerInjection?.maxBudgetTokens) || def.ledgerInjection.maxBudgetTokens),
+      ),
+    },
+    swipeGuard: {
+      excludeTailOnRegenerate: raw.swipeGuard?.excludeTailOnRegenerate !== false,
+      strictSwipeIsolation: raw.swipeGuard?.strictSwipeIsolation !== false,
+    },
+    autoDistill: {
+      everyNFloors: Math.max(0, Math.min(100, Number(raw.autoDistill?.everyNFloors) || 0)),
+    },
+    excludedChatIds: Array.isArray(raw.excludedChatIds)
+      ? Array.from(new Set(raw.excludedChatIds.map(String).filter(Boolean)))
+      : [],
+    chatLedgers,
+  };
+}
