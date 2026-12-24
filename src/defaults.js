@@ -101,6 +101,8 @@ export function createEmptyChatLedger() {
     lastDistilledAt: null,
     lastDistilledFloorCount: 0,
     lastAuditReport: null,
+    /** Snapshot of the latest automatic revision so the user can inspect before/after or undo in 1 click. */
+    lastAutoRevision: null,
   };
 }
 
@@ -143,6 +145,7 @@ export function normalizeChatLedger(raw) {
     lastDistilledAt: raw.lastDistilledAt || null,
     lastDistilledFloorCount: Number(raw.lastDistilledFloorCount) || 0,
     lastAuditReport: raw.lastAuditReport || null,
+    lastAutoRevision: raw.lastAutoRevision || null,
   };
 }
 
@@ -180,6 +183,18 @@ export function createDefaultSettings() {
     autoDistill: {
       /** 0 = manual only (zero extra API cost by default). Set e.g. 6 or 10 to auto-distill every N new floors. */
       everyNFloors: 0,
+    },
+    /** Automatic post-generation self-check & auto-revise loop ("直接看到完美的一章"). */
+    autoReview: {
+      enabled: true,
+      /** 'surgical_revise' (default, keeps prose/tags & edits only issues in-place) | 'regenerate_with_fix' | 'audit_only' */
+      mode: 'surgical_revise',
+      /** Temporarily mask the unchecked draft on that floor while auto-audit/revise is running (with instant reveal button). */
+      maskDraftWhileReviewing: true,
+      /** Maximum automatic revision passes per reply (1~2, hard-capped to prevent loops). */
+      maxPasses: 1,
+      /** Skip trivial/stub replies shorter than this many visible narrative characters. */
+      minCharsToAudit: 60,
     },
     excludedChatIds: [],
     chatLedgers: {},
@@ -253,6 +268,18 @@ export function normalizeSettings(raw) {
     },
     autoDistill: {
       everyNFloors: Math.max(0, Math.min(100, Number(raw.autoDistill?.everyNFloors) || 0)),
+    },
+    autoReview: {
+      enabled: raw.autoReview?.enabled !== false,
+      mode: ['surgical_revise', 'regenerate_with_fix', 'audit_only'].includes(raw.autoReview?.mode)
+        ? raw.autoReview.mode
+        : def.autoReview.mode,
+      maskDraftWhileReviewing: raw.autoReview?.maskDraftWhileReviewing !== false,
+      maxPasses: Math.max(1, Math.min(2, Number(raw.autoReview?.maxPasses) || def.autoReview.maxPasses)),
+      minCharsToAudit: Math.max(
+        10,
+        Math.min(500, Number(raw.autoReview?.minCharsToAudit) || def.autoReview.minCharsToAudit),
+      ),
     },
     excludedChatIds: Array.isArray(raw.excludedChatIds)
       ? Array.from(new Set(raw.excludedChatIds.map(String).filter(Boolean)))

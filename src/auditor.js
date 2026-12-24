@@ -5,7 +5,7 @@
  * and calls `ctx.generateRaw(...)` so API credentials stay 100% isolated inside the host backend.
  */
 
-import { FACT_CATEGORIES } from './defaults.js';
+import { FACT_CATEGORIES, estimateTokens } from './defaults.js';
 import { buildActiveBranchState, saveDistilledFactsToLedger } from './activeBranch.js';
 import { stripNonNarrativeMarkup, extractSummaryBlock, extractSceneTime } from './localExtractor.js';
 
@@ -240,3 +240,322 @@ ${targetClean.slice(0, 3200)}
   }
   return report;
 }
+
+/**
+ * Cleans and structurally validates an AI-revised chapter against the original chapter so
+ * revision can NEVER silently truncate a story or break `<scene_time>/<now_plot>/<summary>` tags.
+ */
+export function validateRevisedChapter(originalText, rawRevisedText) {
+  const orig = String(originalText ?? '');
+  let rev = String(rawRevisedText ?? '').trim();
+  if (!rev) {
+    return { ok: false, reason: '修订模型返回为空', text: '' };
+  }
+
+  // Strip stray reasoning blocks emitted before the revised chapter
+  rev = rev.replace(/^\s*<(think|thinking)\b[^>]*>[\s\S]*?<\/\1>\s*/gi, '').trim();
+
+  // Unwrap accidental outer markdown code fence ONLY if the original wasn't fenced at root
+  if (!orig.trim().startsWith('```') && /^```[a-zA-Z0-9_-]*\s*\n[\s\S]*\n```$/.test(rev)) {
+    rev = rev.replace(/^```[a-zA-Z0-9_-]*\s*\n/, '').replace(/\n```$/, '').trim();
+  }
+
+  const origNarrative = stripNonNarrativeMarkup(orig);
+  const revNarrative = stripNonNarrativeMarkup(rev);
+  if (origNarrative.length >= 80 && revNarrative.length < Math.floor(origNarrative.length * 0.35)) {
+    return {
+      ok: false,
+      reason: `修订结果过短（原文约 ${origNarrative.length} 字，修订稿仅 ${revNarrative.length} 字），疑似被截断，已保留原文。`,
+      text: '',
+    };
+  }
+
+  // Structural tag preservation: if original carried `<scene_time>...</scene_time>` or `<now_plot>...</now_plot>`
+  // and the reviser accidentally omitted the outer tag, restore it cleanly so display regexes keep working!
+  const origSceneTime = orig.match(/<scene_time>[\s\S]*?<\/scene_time>/i)?.[0] || '';
+  if (origSceneTime && !/<scene_time>/i.test(rev)) {
+    rev = `${origSceneTime}\n${rev}`;
+  }
+
+  const origHadNowPlot = /<now_plot>/i.test(orig) && /<\/now_plot>/i.test(orig);
+  if (origHadNowPlot && !/<now_plot>/i.test(rev)) {
+    // Wrap narrative portion (between optional <scene_time> and optional <summary>) in <now_plot>
+    const sceneMatch = rev.match(/^(<scene_time>[\s\S]*?<\/scene_time>\s*)/i);
+    const prefix = sceneMatch ? sceneMatch[1] : '';
+    let rest = sceneMatch ? rev.slice(prefix.length) : rev;
+    const sumIdx = rest.search(/<summary\b/i);
+    if (sumIdx >= 0) {
+      const body = rest.slice(0, sumIdx).trim();
+      const tail = rest.slice(sumIdx).trim();
+      rev = `${prefix}<now_plot>\n${body}\n</now_plot>\n${tail}`;
+    } else {
+      rev = `${prefix}<now_plot>\n${rest.trim()}\n</now_plot>`;
+    }
+  }
+
+  const origSummary = orig.match(/<summary\b[^>]*>[\s\S]*?<\/summary>/i)?.[0] || '';
+  if (origSummary && !/<summary\b/i.test(rev)) {
+    rev = `${rev}\n${origSummary}`;
+  }
+
+  return { ok: true, reason: '', text: rev };
+}
+
+/**
+ * Surgically revises a newly generated chapter in-place to eliminate ONLY the detected
+ * hallucinations & continuity contradictions while preserving the chapter's prose, tone,
+ * pacing, and formatting tags (`<scene_time>`, `<now_plot>`, `<summary>`, etc.).
+ */
+export async function reviseReplyWithFindings({
+  chat,
+  ledger,
+  ctx,
+  auditReport,
+  maxHistoryFloors = 16,
+}) {
+  if (typeof ctx?.generateRaw !== 'function') {
+    throw new Error('当前宿主未提供 generateRaw 接口，无法执行自动修订。');
+  }
+  const branchState = buildActiveBranchState(chat, { excludeTailAssistant: false });
+  const targetFloor = branchState.floorMap.get(auditReport.targetFloorIndex);
+  if (!targetFloor) {
+    throw new Error(`未找到待修订的第 #${auditReport.targetFloorIndex} 楼。`);
+  }
+
+  const priorFloors = branchState.visibleFloors.filter((f) => f.index < targetFloor.index);
+  const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 580);
+  const pinnedText = (ledger?.pinnedFacts || [])
+    .filter((f) => f.enabled !== false)
+    .map((f) => `- ${f.text}`)
+    .join('\n');
+
+  const issueLines = [];
+  for (const h of auditReport.hallucinations || []) {
+    issueLines.push(`- 【无中生有】原文「${h.quote || ''}」→ 问题：${h.reason || ''}`);
+  }
+  for (const c of auditReport.contradictions || []) {
+    issueLines.push(`- 【前后矛盾】原文「${c.quote || ''}」→ 冲突：${c.conflictsWith || ''}`);
+  }
+  if (auditReport.suggestedFix) {
+    issueLines.push(`- 【纠偏方向】${auditReport.suggestedFix}`);
+  }
+
+  const systemPrompt = `你是专业的小说定稿审校编辑。你的任务是对「待修订的本章初稿」做**定点精准修订**，彻底消除审校指出的“无中生有”与“前后矛盾”，然后直接交付最终成品章节。
+严格遵守以下铁律：
+1. **只改有问题的部分**：保留原稿优秀的文笔、叙事节奏、人物口吻、对话风格以及所有正常的剧情推进，不要大幅缩水或改写成提纲。
+2. **完整保留所有结构标签**：如果原稿包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\` 或 \`——状态追踪——\`，必须在定稿中完整保留相同标签格式，并同步修正 \`<summary>\` 与状态追踪里受影响的条目。
+3. **绝不再造新幻觉**：修改时严格依据「前文正史记录」与「已锁定事实」，不可为了圆场而再编造新的未出现设定。
+4. **纯净直出**：直接输出修订后的完整章节正文，严禁输出任何“好的，我已修改如下”“修改说明”等元话语，也不要用 \`\`\` 代码块包裹整章。`;
+
+  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1]?.index ?? 0} 楼，仅当前选定版本）】
+${priorTranscript}
+
+【本章初稿查出的问题清单（必须全部修正）】
+${issueLines.join('\n')}
+
+【待修订的本章初稿（第 #${targetFloor.index} 楼）】
+${targetFloor.text}
+
+请直接输出修正后的完整章节定稿：`;
+
+  const maxTokens = Math.min(
+    8192,
+    Math.max(2400, Math.ceil(estimateTokens(targetFloor.text) * 1.45) + 600),
+  );
+  const rawRevised = await ctx.generateRaw({
+    systemPrompt,
+    prompt,
+    maxTokens,
+  });
+
+  const validated = validateRevisedChapter(targetFloor.text, rawRevised);
+  if (!validated.ok) {
+    throw new Error(validated.reason);
+  }
+
+  return {
+    originalText: targetFloor.text,
+    revisedText: validated.text,
+    floorIndex: targetFloor.index,
+    swipeId: targetFloor.swipeId,
+    swipeCount: targetFloor.swipeCount,
+    originalHash: targetFloor.hash,
+  };
+}
+
+/**
+ * End-to-end Automatic Self-Check & Auto-Revise Pipeline ("自动审校 + 有问题自动修正后呈现完美一章").
+ *
+ * Designed to be invoked automatically on `GENERATION_ENDED`:
+ *   1. Checks whether the newly generated chapter qualifies (assistant reply, has prior history,
+ *      long enough, not already reviewed, not aborted/impersonate).
+ *   2. Runs `auditLatestReply` against the active branch.
+ *   3. If `verdict === 'issues'` and `mode === 'surgical_revise'`, runs `reviseReplyWithFindings`
+ *      and commits the polished chapter via `applyRevisedText(...)` (only if the floor was not
+ *      modified/swiped by the user while revising!).
+ *   4. Optionally double-checks up to `maxPasses` (hard-capped at 2).
+ */
+export async function runAutoReviewPipeline({
+  settings,
+  chatId,
+  getChat,
+  ledger,
+  ctx,
+  applyRevisedText,
+  onStageChange,
+  isCancelled,
+}) {
+  const cfg = settings?.autoReview;
+  if (!cfg?.enabled) {
+    return { status: 'disabled' };
+  }
+  if (typeof ctx?.generateRaw !== 'function') {
+    return { status: 'no_generate_raw' };
+  }
+
+  const initialChat = getChat();
+  const initialBranch = buildActiveBranchState(initialChat, { excludeTailAssistant: false });
+  const visible = initialBranch.visibleFloors;
+  if (visible.length < 2) {
+    return { status: 'skipped_no_history' };
+  }
+  const tail = visible[visible.length - 1];
+  if (!tail || tail.role !== 'assistant') {
+    return { status: 'skipped_not_assistant' };
+  }
+  const plainLen = stripNonNarrativeMarkup(tail.text).length;
+  if (plainLen < (cfg.minCharsToAudit || 60)) {
+    return { status: 'skipped_too_short' };
+  }
+
+  const maxPasses = Math.max(1, Math.min(2, Number(cfg.maxPasses) || 1));
+  const originalFirstDraft = tail.text;
+  let totalRevisions = 0;
+  let lastAudit = null;
+  let lastRevisionMeta = null;
+
+  for (let pass = 1; pass <= maxPasses; pass += 1) {
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+
+    onStageChange?.({
+      stage: 'auditing',
+      pass,
+      maxPasses,
+      floorIndex: tail.index,
+      message:
+        pass === 1
+          ? '正在自动复检本章连续性与幻觉…'
+          : `正在进行第 ${pass} 轮定稿复核…`,
+    });
+
+    const curChat = getChat();
+    const curBranch = buildActiveBranchState(curChat, { excludeTailAssistant: false });
+    const curTail = curBranch.floorMap.get(tail.index);
+    if (!curTail || curTail.swipeId !== tail.swipeId) {
+      return { status: 'aborted_floor_changed', lastAudit };
+    }
+
+    lastAudit = await auditLatestReply({ chat: curChat, ledger, ctx });
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+
+    if (lastAudit.verdict === 'clean') {
+      return {
+        status: totalRevisions > 0 ? 'revised_clean' : 'clean',
+        passes: pass,
+        revisions: totalRevisions,
+        lastAudit,
+        lastRevisionMeta,
+      };
+    }
+
+    if (cfg.mode === 'audit_only') {
+      return {
+        status: 'issues_reported',
+        passes: pass,
+        revisions: 0,
+        lastAudit,
+      };
+    }
+
+    if (cfg.mode === 'regenerate_with_fix') {
+      return {
+        status: 'request_regenerate_with_fix',
+        passes: pass,
+        revisions: 0,
+        lastAudit,
+        suggestedFix: lastAudit.suggestedFix || lastAudit.summary,
+      };
+    }
+
+    // Default mode: 'surgical_revise'
+    const issueCount =
+      (lastAudit.hallucinations?.length || 0) + (lastAudit.contradictions?.length || 0);
+    onStageChange?.({
+      stage: 'revising',
+      pass,
+      maxPasses,
+      floorIndex: tail.index,
+      issueCount,
+      message: `发现 ${issueCount || 1} 处疑似无中生有/矛盾，正在自动修订本章…`,
+    });
+
+    const rev = await reviseReplyWithFindings({
+      chat: curChat,
+      ledger,
+      ctx,
+      auditReport: lastAudit,
+    });
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+
+    // Final safety check before mutating chat: ensure user didn't edit or swipe away during revision!
+    const latestChat = getChat();
+    const latestBranch = buildActiveBranchState(latestChat, { excludeTailAssistant: false });
+    const latestTail = latestBranch.floorMap.get(tail.index);
+    if (!latestTail || latestTail.swipeId !== rev.swipeId || latestTail.hash !== rev.originalHash) {
+      return { status: 'aborted_floor_changed', lastAudit };
+    }
+
+    await applyRevisedText({
+      chatId,
+      floorIndex: rev.floorIndex,
+      swipeId: rev.swipeId,
+      revisedText: rev.revisedText,
+    });
+
+    totalRevisions += 1;
+    lastRevisionMeta = {
+      revisedAt: new Date().toISOString(),
+      floorIndex: rev.floorIndex,
+      swipeId: rev.swipeId,
+      swipeCount: rev.swipeCount,
+      originalText: originalFirstDraft,
+      revisedText: rev.revisedText,
+      hallucinations: lastAudit.hallucinations || [],
+      contradictions: lastAudit.contradictions || [],
+      summary: lastAudit.summary,
+    };
+    if (ledger) {
+      ledger.lastAutoRevision = lastRevisionMeta;
+    }
+
+    // If maxPasses == 1, finish right after committing the clean surgical revision
+    if (pass >= maxPasses) {
+      return {
+        status: 'revised',
+        passes: pass,
+        revisions: totalRevisions,
+        lastAudit,
+        lastRevisionMeta,
+      };
+    }
+  }
+
+  return {
+    status: totalRevisions > 0 ? 'revised' : 'clean',
+    passes: maxPasses,
+    revisions: totalRevisions,
+    lastAudit,
+    lastRevisionMeta,
+  };
+}
+

@@ -191,6 +191,30 @@ export class ContinuityInjector {
     const desiredSlots = new Map();
     const entries = [];
 
+    // Optional Slot 0: One-Shot Auto-Correction Slot (used only in `regenerate_with_fix` mode)
+    const fixText = String(opts.oneShotCorrection || '').trim();
+    if (allowed && fixText) {
+      const fixSlotKey = `${SLOT_PREFIX}oneshot_fix`;
+      const fixExpanded = substitute(
+        `[Continuity Guard · 本轮纠偏指令（最高优先级）]\n上一次生成的草稿被检测到以下无中生有或前后矛盾，请在本次重新生成中严格修正，绝不再犯：\n${fixText}`,
+      );
+      const fixEntry = {
+        id: 'oneshot_fix',
+        slotKey: fixSlotKey,
+        title: '单次自动纠偏指令 (One-Shot Correction)',
+        active: true,
+        skipReason: '',
+        role: 0,
+        position: PROMPT_POSITION.IN_CHAT,
+        depth: 0,
+        expandedText: fixExpanded,
+        chars: fixExpanded.length,
+        tokens: estimateTokens(fixExpanded),
+      };
+      entries.push(fixEntry);
+      desiredSlots.set(fixSlotKey, fixEntry);
+    }
+
     // Slot 1: Grounded Continuity & Anti-Hallucination Core Protocol
     const protoSlotKey = `${SLOT_PREFIX}protocol`;
     const protoRaw = (settings.protocol?.content || '').trim();

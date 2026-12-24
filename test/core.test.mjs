@@ -12,7 +12,12 @@ import {
 } from '../src/activeBranch.js';
 import { extractLocalContinuitySnapshot } from '../src/localExtractor.js';
 import { ContinuityInjector } from '../src/injector.js';
-import { distillActiveBranchFacts, auditLatestReply } from '../src/auditor.js';
+import {
+  distillActiveBranchFacts,
+  auditLatestReply,
+  validateRevisedChapter,
+  runAutoReviewPipeline,
+} from '../src/auditor.js';
 
 function makeChatWithTenSwipes(activeSwipeId) {
   const tenSwipes = Array.from({ length: 10 }, (_, idx) =>
@@ -181,4 +186,162 @@ test('AI distiller & reply hallucination auditor parse structured JSON cleanly a
   assert.equal(audited.verdict, 'issues');
   assert.equal(audited.hallucinations.length, 1);
   assert.ok(audited.suggestedFix.includes('银钥匙'));
+});
+
+test('validateRevisedChapter preserves <scene_time>/<now_plot>/<summary> tags and rejects truncated revisions', () => {
+  const original = `<scene_time>2026-09-17T14:20|星期四|昼|晴</scene_time>
+<now_plot>琴握紧长剑立于蒙德城外，昨日你交给她的银钥匙在她掌心微微发烫，她凝视天空中的王座沉声应答，微风吹起骑士团披风，远处大教堂钟声回荡，周围骑士们屏息戒备，空气仿佛凝固一般紧张。</now_plot>
+<summary>琴在城外与魔王对峙，拿出昨日银钥匙。</summary>`;
+
+  // Case 1: Reviser returns clean prose inside code fence + <think> block and forgets outer tags -> restored cleanly
+  const noisyRevised = `<think>删除无中生有的银钥匙</think>
+\`\`\`markdown
+琴握紧长剑立于蒙德城外，她紧盯着天空中的黑曜石王座沉声应答，微风吹起骑士团披风，远处大教堂的钟声回荡在广场上空，周围骑士们屏息戒备，空气仿佛凝固一般紧张。
+\`\`\``;
+  const okRes = validateRevisedChapter(original, noisyRevised);
+  assert.equal(okRes.ok, true);
+  assert.ok(!okRes.text.includes('<think>'), 'Must strip stray <think> tags');
+  assert.ok(!okRes.text.includes('```'), 'Must unwrap outer code fence');
+  assert.ok(okRes.text.includes('<scene_time>2026-09-17T14:20'), 'Must preserve <scene_time>');
+  assert.ok(okRes.text.includes('<now_plot>') && okRes.text.includes('</now_plot>'), 'Must preserve <now_plot>');
+  assert.ok(okRes.text.includes('<summary>'), 'Must preserve <summary>');
+
+  // Case 2: Severely truncated output must be rejected so original chapter is never destroyed
+  const truncatedRes = validateRevisedChapter(original, '琴站在城外。');
+  assert.equal(truncatedRes.ok, false);
+  assert.ok(truncatedRes.reason.includes('过短'));
+});
+
+test('runAutoReviewPipeline automatically detects hallucinations, surgically revises in-place, and stores undo snapshot', async () => {
+  const settings = createDefaultSettings();
+  const chat = makeChatWithTenSwipes(2); // Active Swipe 3/10
+  // Replace Swipe 3/10 with a long chapter containing a hallucinated "银钥匙"
+  const originalDraft = `<scene_time>2026-09-17T14:12|星期四|昼|晴</scene_time>
+<now_plot>琴执行了方案3并交出信物3号，随后她顺手摸出昨天魔王赏赐的银钥匙放在石桌上，低声提醒大教堂内的众人日落前绝不可擅自离去，窗外风声呼啸，蒙德城的旗帜在猩红天幕下猎猎作响。</now_plot>
+<summary>琴执行方案3并拿出昨日银钥匙。</summary>`;
+  chat[2].mes = originalDraft;
+  chat[2].swipes[2] = originalDraft;
+
+  const ledger = createEmptyChatLedger();
+  const stages = [];
+  let appliedPayload = null;
+
+  const mockCtx = {
+    generateRaw: async ({ systemPrompt }) => {
+      if (systemPrompt.includes('审校员')) {
+        return JSON.stringify({
+          verdict: 'issues',
+          summary: '捏造了前文从未出现的银钥匙。',
+          hallucinations: [{ quote: '昨天魔王赏赐的银钥匙', reason: '前文仅提及方案3与信物3号，从未出现银钥匙' }],
+          contradictions: [],
+          suggestedFix: '删除银钥匙相关描写，只保留方案3与信物3号。',
+        });
+      }
+      // Surgical reviser call
+      return `<scene_time>2026-09-17T14:12|星期四|昼|晴</scene_time>
+<now_plot>琴执行了方案3并郑重交出信物3号，随后她抬手按在石桌边缘，低声提醒大教堂内的众人日落前绝不可擅自离去，窗外风声呼啸，蒙德城的旗帜在猩红天幕下猎猎作响。</now_plot>
+<summary>琴执行方案3并交出信物3号，重申日落前不得离开大教堂。</summary>`;
+    },
+  };
+
+  const result = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-auto',
+    getChat: () => chat,
+    ledger,
+    ctx: mockCtx,
+    applyRevisedText: async (payload) => {
+      appliedPayload = payload;
+      chat[payload.floorIndex].mes = payload.revisedText;
+      chat[payload.floorIndex].swipes[payload.swipeId] = payload.revisedText;
+    },
+    onStageChange: (info) => stages.push(info.stage),
+  });
+
+  assert.equal(result.status, 'revised');
+  assert.deepEqual(stages, ['auditing', 'revising']);
+  assert.ok(appliedPayload, 'Must commit surgical revision');
+  assert.equal(appliedPayload.floorIndex, 2);
+  assert.equal(appliedPayload.swipeId, 2);
+  assert.ok(!chat[2].mes.includes('银钥匙'), 'Hallucinated item must be removed from committed chapter');
+  assert.ok(chat[2].mes.includes('信物3号'), 'Canonical fact must stay intact');
+  assert.ok(ledger.lastAutoRevision, 'Must record undo snapshot in ledger');
+  assert.equal(ledger.lastAutoRevision.originalText, originalDraft);
+});
+
+test('runAutoReviewPipeline aborts safely if user switches Swipe mid-revision (never overwrites wrong swipe)', async () => {
+  const settings = createDefaultSettings();
+  const chat = makeChatWithTenSwipes(2); // Starts on Swipe 3/10
+  const longText = `<now_plot>琴执行方案3交出信物3号，同时拿出了一把凭空捏造的银钥匙放在木桌上，四周骑士神情紧张地望向天空裂隙，狂风席卷广场吹得旗帜剧烈摆动，钟楼传出沉重回响。</now_plot>`;
+  chat[2].mes = longText;
+  chat[2].swipes[2] = longText;
+
+  const ledger = createEmptyChatLedger();
+  let appliedCount = 0;
+
+  const mockCtx = {
+    generateRaw: async ({ systemPrompt }) => {
+      if (systemPrompt.includes('审校员')) {
+        return JSON.stringify({
+          verdict: 'issues',
+          summary: '捏造了银钥匙。',
+          hallucinations: [{ quote: '银钥匙', reason: '无中生有' }],
+          contradictions: [],
+          suggestedFix: '删掉银钥匙。',
+        });
+      }
+      // Simulate user switching Swipe 3/10 -> Swipe 5/10 while reviser model is thinking!
+      chat[2].swipe_id = 4;
+      chat[2].mes = chat[2].swipes[4];
+      return `<now_plot>琴执行方案3交出信物3号，四周骑士神情紧张地望向天空裂隙，狂风席卷广场吹得旗帜剧烈摆动，钟楼传出沉重回响。</now_plot>`;
+    },
+  };
+
+  const result = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-race',
+    getChat: () => chat,
+    ledger,
+    ctx: mockCtx,
+    applyRevisedText: async () => {
+      appliedCount += 1;
+    },
+  });
+
+  assert.equal(result.status, 'aborted_floor_changed');
+  assert.equal(appliedCount, 0, 'Must NEVER overwrite a swipe after user switched away');
+  assert.ok(chat[2].mes.includes('方案5'), 'User selected Swipe 5/10 must remain untouched');
+});
+
+test('runAutoReviewPipeline passes cleanly without modifying chat when no hallucinations exist', async () => {
+  const settings = createDefaultSettings();
+  const chat = makeChatWithTenSwipes(2);
+  const cleanText = `<now_plot>琴执行方案3并交出信物3号，随后依照约定留在大教堂内静候日落，窗外狂风骤起，蒙德广场上的风车缓缓停转，骑士们严阵以待地注视着天际猩红的裂隙。</now_plot>`;
+  chat[2].mes = cleanText;
+  chat[2].swipes[2] = cleanText;
+
+  let appliedCount = 0;
+  const result = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-clean',
+    getChat: () => chat,
+    ledger: createEmptyChatLedger(),
+    ctx: {
+      generateRaw: async () =>
+        JSON.stringify({
+          verdict: 'clean',
+          summary: '剧情连贯，未发现无中生有或矛盾。',
+          hallucinations: [],
+          contradictions: [],
+          suggestedFix: '',
+        }),
+    },
+    applyRevisedText: async () => {
+      appliedCount += 1;
+    },
+  });
+
+  assert.equal(result.status, 'clean');
+  assert.equal(appliedCount, 0);
+  assert.equal(chat[2].mes, cleanText);
 });

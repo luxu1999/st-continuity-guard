@@ -23,7 +23,12 @@ import {
   normalizeSettings,
 } from './src/defaults.js';
 import { ContinuityInjector } from './src/injector.js';
-import { distillActiveBranchFacts, auditLatestReply } from './src/auditor.js';
+import {
+  distillActiveBranchFacts,
+  auditLatestReply,
+  reviseReplyWithFindings,
+  runAutoReviewPipeline,
+} from './src/auditor.js';
 import { runContinuityDiagnostics } from './src/diagnostics.js';
 import { openContinuityInspectorModal } from './src/inspector.js';
 
@@ -31,6 +36,14 @@ const ROOT_ID = 'st_continuity_guard_settings';
 const MENU_INSPECT_ID = 'st_cg_menu_inspect';
 const MENU_DISTILL_ID = 'st_cg_menu_distill';
 const MENU_AUDIT_ID = 'st_cg_menu_audit';
+const MASK_STYLE_ID = 'st_cg_draft_mask_style';
+const SHIELD_BAR_ID = 'st_cg_draft_shield_bar';
+
+const AUTO_REVIEW_MODE_LABELS = {
+  surgical_revise: '原地定点修订（推荐：保留文风与渲染标签，只修幻觉/矛盾）',
+  regenerate_with_fix: '带纠偏指令自动重生成新 Swipe（消耗一次整章重生成）',
+  audit_only: '仅自动核查并弹窗提醒（不改正文）',
+};
 
 function esc(str) {
   return String(str ?? '')
@@ -83,8 +96,19 @@ class ContinuityGuardApp {
     this.bodyEl = null;
     this.busyDistill = false;
     this.busyAudit = false;
+    this.busyRevise = false;
     this.lastDiag = null;
     this.initialized = false;
+
+    // Hands-free automatic post-generation self-check & revision state
+    this._lastGenMode = null;
+    this._autoReviewInFlight = false;
+    this._autoReviewCancel = false;
+    this._autoReviewChatId = null;
+    this._autoReviewStage = null;
+    this._oneShotCorrection = '';
+    this._skipNextAutoReviewOnce = false;
+    this._reviewedFingerprints = new Set();
   }
 
   getSettings() {
@@ -128,6 +152,357 @@ class ContinuityGuardApp {
       s.chatLedgers[chatId] = normalizeChatLedger(s.chatLedgers[chatId]);
     }
     return s.chatLedgers[chatId];
+  }
+
+  rememberReviewedKey(key) {
+    if (!key) return;
+    this._reviewedFingerprints.add(key);
+    if (this._reviewedFingerprints.size > 200) {
+      const first = this._reviewedFingerprints.values().next().value;
+      if (first) this._reviewedFingerprints.delete(first);
+    }
+  }
+
+  /**
+   * Non-destructively blurs the unchecked draft text on a single floor via a temporary <style> tag
+   * (zero DOM mutation inside React-managed message cards, safe across virtual-scroll recycling).
+   */
+  setDraftMask(floorIndex, enabled) {
+    if (typeof document === 'undefined') return;
+    const existing = document.getElementById(MASK_STYLE_ID);
+    if (!enabled || typeof floorIndex !== 'number') {
+      existing?.remove();
+      return;
+    }
+    const css = `
+      .mes[mesid="${floorIndex}"] .mes_text,
+      .mes[data-mesid="${floorIndex}"] .mes_text {
+        filter: blur(7px) !important;
+        opacity: 0.24 !important;
+        pointer-events: none !important;
+        user-select: none !important;
+        transition: filter 0.22s ease, opacity 0.22s ease !important;
+      }
+    `;
+    const styleEl = existing || document.createElement('style');
+    styleEl.id = MASK_STYLE_ID;
+    styleEl.textContent = css;
+    if (!existing) document.head.appendChild(styleEl);
+  }
+
+  /**
+   * Floating top-center progress pill shown while hands-free auto-audit / auto-revision runs,
+   * always visible even when the chat jumps to the top of a long chapter.
+   */
+  showDraftShield({ floorIndex, stage, message, masked }) {
+    if (typeof document === 'undefined') return;
+    let bar = document.getElementById(SHIELD_BAR_ID);
+    if (!bar) {
+      bar = document.createElement('div');
+      bar.id = SHIELD_BAR_ID;
+      bar.className = 'st-cg-shield-bar';
+      document.body.appendChild(bar);
+    }
+    bar.dataset.stage = stage || 'auditing';
+    bar.innerHTML = `
+      <span class="st-cg-spinner" aria-hidden="true"></span>
+      <span class="st-cg-shield-text">
+        <strong>Continuity Guard · #${esc(floorIndex)}</strong>
+        <span>${esc(message)}</span>
+      </span>
+      <span class="st-cg-shield-actions">
+        ${masked ? `<button type="button" class="st-cg-shield-btn" data-shield-reveal>👁 先看初稿</button>` : ''}
+        <button type="button" class="st-cg-shield-btn" data-shield-cancel>✕ 取消</button>
+      </span>
+    `;
+    bar.querySelector('[data-shield-reveal]')?.addEventListener('click', () => {
+      this.setDraftMask(null, false);
+      bar.querySelector('[data-shield-reveal]')?.remove();
+    });
+    bar.querySelector('[data-shield-cancel]')?.addEventListener('click', () => {
+      this._autoReviewCancel = true;
+      this.clearDraftShield();
+      notify('info', '已取消本轮自动审校，保留当前原文。');
+    });
+  }
+
+  clearDraftShield() {
+    this.setDraftMask(null, false);
+    if (typeof document !== 'undefined') {
+      document.getElementById(SHIELD_BAR_ID)?.remove();
+    }
+  }
+
+  /**
+   * Commits revised text onto the exact target floor + active swipe in both
+   * Rust-SillyTavern (`saveChat()` patches SQLite & reloads React cleanly) and Official SillyTavern.
+   */
+  async applyRevisedTextToHost({ floorIndex, swipeId, revisedText }) {
+    const liveCtx = getContextSafe();
+    const chat = Array.isArray(liveCtx?.chat) ? liveCtx.chat : [];
+    const target = chat[floorIndex];
+    if (!target) {
+      throw new Error(`无法定位第 #${floorIndex} 楼，未能写回修订稿。`);
+    }
+    target.mes = revisedText;
+    if (Array.isArray(target.swipes)) {
+      const sid = typeof swipeId === 'number' ? swipeId : Number(target.swipe_id) || 0;
+      if (sid >= 0 && sid < target.swipes.length) {
+        target.swipes[sid] = revisedText;
+      }
+    }
+    // IMPORTANT: invoke saveChat() immediately on THIS `liveCtx` before calling getContextSafe() again!
+    if (typeof liveCtx.saveChat === 'function') {
+      await liveCtx.saveChat();
+    }
+    // Official SillyTavern UI refresh hooks (no-op on Rust-SillyTavern where saveChat reloads chat)
+    if (typeof liveCtx.updateMessageBlock === 'function') {
+      try {
+        liveCtx.updateMessageBlock(floorIndex, target);
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      const evName = liveCtx?.eventTypes?.MESSAGE_UPDATED || 'message_updated';
+      liveCtx?.eventSource?.emit?.(evName, floorIndex);
+    } catch {
+      // ignore
+    }
+  }
+
+  async handleAutoReviewOnGenerationEnded(report) {
+    const s = this.getSettings();
+    const finishedMode = this._lastGenMode;
+    this._lastGenMode = null;
+
+    // Never auto-review user impersonation drafts
+    if (finishedMode === 'impersonate') return;
+    if (this._skipNextAutoReviewOnce) {
+      this._skipNextAutoReviewOnce = false;
+      return;
+    }
+    if (!s.enabled || !s.autoReview?.enabled || !report?.allowed || !report?.chatId) return;
+    if (this._autoReviewInFlight) return;
+
+    const visible = report.branchState?.visibleFloors || [];
+    if (visible.length < 2) return;
+    const tail = visible[visible.length - 1];
+    if (!tail || tail.role !== 'assistant') return;
+
+    const initialKey = `${report.chatId}:${tail.index}:${tail.swipeId}:${tail.hash}`;
+    if (this._reviewedFingerprints.has(initialKey)) return;
+
+    const ctx = getContextSafe();
+    if (typeof ctx?.generateRaw !== 'function') return;
+
+    const ledger = this.getOrCreateChatLedger(report.chatId);
+    const shouldMask = Boolean(
+      s.autoReview.maskDraftWhileReviewing && s.autoReview.mode !== 'audit_only',
+    );
+    let maskCurrentlyVisible = shouldMask;
+
+    this._autoReviewInFlight = true;
+    this._autoReviewCancel = false;
+    this._autoReviewChatId = report.chatId;
+    this._autoReviewStage = {
+      stage: 'auditing',
+      floorIndex: tail.index,
+      message: '正在自动复检本章连续性与幻觉…',
+    };
+    this.updateHeaderSummary();
+
+    let triggerRegenWithFix = null;
+
+    try {
+      if (shouldMask) {
+        this.setDraftMask(tail.index, true);
+      }
+      this.showDraftShield({
+        floorIndex: tail.index,
+        stage: 'auditing',
+        message: '正在自动复检本章连续性与幻觉…',
+        masked: maskCurrentlyVisible,
+      });
+
+      const res = await runAutoReviewPipeline({
+        settings: s,
+        chatId: report.chatId,
+        getChat: () => {
+          const c = getContextSafe();
+          return Array.isArray(c?.chat) ? c.chat : [];
+        },
+        ledger,
+        ctx,
+        applyRevisedText: async ({ floorIndex, swipeId, revisedText }) => {
+          await this.applyRevisedTextToHost({ floorIndex, swipeId, revisedText });
+          // Stamp post-revision fingerprint so it won't re-trigger
+          const postBranch = this.syncInjection({ isRegenerating: false })?.branchState;
+          const postFloor = postBranch?.floorMap?.get(floorIndex);
+          if (postFloor) {
+            this.rememberReviewedKey(
+              `${report.chatId}:${postFloor.index}:${postFloor.swipeId}:${postFloor.hash}`,
+            );
+          }
+        },
+        onStageChange: (info) => {
+          this._autoReviewStage = info;
+          maskCurrentlyVisible = Boolean(document.getElementById(MASK_STYLE_ID));
+          this.showDraftShield({
+            floorIndex: info.floorIndex,
+            stage: info.stage,
+            message: info.message,
+            masked: maskCurrentlyVisible,
+          });
+          this.updateHeaderSummary();
+        },
+        isCancelled: () => this._autoReviewCancel,
+      });
+
+      this.rememberReviewedKey(initialKey);
+      this.saveSettings();
+      this.syncInjection({ isRegenerating: false });
+
+      if (res.status === 'clean') {
+        notify('success', `✅ 第 #${tail.index} 楼自动复检通过，剧情连贯无幻觉。`);
+      } else if (res.status === 'revised' || res.status === 'revised_clean') {
+        const fixedCount =
+          (res.lastRevisionMeta?.hallucinations?.length || 0) +
+          (res.lastRevisionMeta?.contradictions?.length || 0);
+        notify(
+          'success',
+          `✨ 第 #${tail.index} 楼发现 ${fixedCount || 1} 处疑似无中生有/矛盾，已自动修订为定稿（面板可一键对比或还原初稿）。`,
+        );
+      } else if (res.status === 'issues_reported') {
+        notify(
+          'warning',
+          `⚠️ 第 #${tail.index} 楼自动复检发现疑似幻觉/矛盾，请打开 Continuity Guard 查看详情。`,
+        );
+      } else if (res.status === 'request_regenerate_with_fix' && res.suggestedFix) {
+        triggerRegenWithFix = res.suggestedFix;
+      }
+    } catch (err) {
+      notify(
+        'warning',
+        `自动审校未完成（已保留原章节）：${err?.message || String(err)}`,
+      );
+    } finally {
+      this.clearDraftShield();
+      this._autoReviewInFlight = false;
+      this._autoReviewStage = null;
+      this._autoReviewChatId = null;
+      this.updateHeaderSummary();
+      if (this.bodyEl) this.renderBody();
+    }
+
+    // Execute optional `regenerate_with_fix` AFTER releasing lock & shield so generation runs cleanly
+    if (triggerRegenWithFix && !this._autoReviewCancel) {
+      const liveCtx = getContextSafe();
+      if (typeof liveCtx?.Generate === 'function') {
+        this._oneShotCorrection = triggerRegenWithFix;
+        this._skipNextAutoReviewOnce = (Number(s.autoReview.maxPasses) || 1) <= 1;
+        this.syncInjection({
+          isRegenerating: true,
+          oneShotCorrection: this._oneShotCorrection,
+        });
+        notify('info', `🔄 第 #${tail.index} 楼发现疑似幻觉/矛盾，正在携带纠偏指令自动重新生成…`);
+        void liveCtx.Generate('regenerate');
+      }
+    }
+  }
+
+  async handleManualSurgicalRevise() {
+    if (this.busyRevise || this._autoReviewInFlight) return null;
+    const ctx = getContextSafe();
+    const chatId = ctx?.chatId ? String(ctx.chatId) : '';
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    if (!chatId || chat.length < 2) {
+      notify('warning', '请先打开包含 AI 回复的聊天记录。');
+      return null;
+    }
+    const ledger = this.getOrCreateChatLedger(chatId);
+    const audit = ledger.lastAuditReport;
+    if (!audit || audit.verdict !== 'issues') {
+      notify('info', '请先点击「核查最新回复」定位问题，再执行定点修订。');
+      return null;
+    }
+
+    this.busyRevise = true;
+    this.renderBody();
+    try {
+      const rev = await reviseReplyWithFindings({ chat, ledger, ctx, auditReport: audit });
+      await this.applyRevisedTextToHost({
+        floorIndex: rev.floorIndex,
+        swipeId: rev.swipeId,
+        revisedText: rev.revisedText,
+      });
+      ledger.lastAutoRevision = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: rev.floorIndex,
+        swipeId: rev.swipeId,
+        swipeCount: rev.swipeCount,
+        originalText: rev.originalText,
+        revisedText: rev.revisedText,
+        hallucinations: audit.hallucinations || [],
+        contradictions: audit.contradictions || [],
+        summary: audit.summary,
+      };
+      this.saveSettings();
+      const postReport = this.syncInjection({ isRegenerating: false });
+      const postFloor = postReport.branchState?.floorMap?.get(rev.floorIndex);
+      if (postFloor) {
+        this.rememberReviewedKey(
+          `${chatId}:${postFloor.index}:${postFloor.swipeId}:${postFloor.hash}`,
+        );
+      }
+      notify('success', `✨ 第 #${rev.floorIndex} 楼已完成定点修订并保存（可随时一键还原初稿）。`);
+      return rev;
+    } catch (err) {
+      notify('error', `定点修订失败：${err?.message || String(err)}`);
+      return null;
+    } finally {
+      this.busyRevise = false;
+      this.renderBody();
+    }
+  }
+
+  async handleUndoLastAutoRevision() {
+    const ctx = getContextSafe();
+    const chatId = ctx?.chatId ? String(ctx.chatId) : '';
+    if (!chatId) return;
+    const ledger = this.getOrCreateChatLedger(chatId);
+    const rev = ledger.lastAutoRevision;
+    if (!rev || typeof rev.originalText !== 'string') {
+      notify('warning', '当前聊天没有可还原的修订记录。');
+      return;
+    }
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    const target = chat[rev.floorIndex];
+    if (!target) {
+      notify('warning', `第 #${rev.floorIndex} 楼已不存在，无法还原。`);
+      return;
+    }
+    if (typeof target.swipe_id === 'number' && target.swipe_id !== rev.swipeId) {
+      notify(
+        'warning',
+        `第 #${rev.floorIndex} 楼当前已切换至第 ${target.swipe_id + 1} 页，请先切回第 ${rev.swipeId + 1} 页再还原。`,
+      );
+      return;
+    }
+    try {
+      await this.applyRevisedTextToHost({
+        floorIndex: rev.floorIndex,
+        swipeId: rev.swipeId,
+        revisedText: rev.originalText,
+      });
+      ledger.lastAutoRevision = null;
+      this.saveSettings();
+      this.syncInjection({ isRegenerating: false });
+      this.renderBody();
+      notify('success', `已将第 #${rev.floorIndex} 楼还原为修订前初稿。`);
+    } catch (err) {
+      notify('error', `还原初稿失败：${err?.message || String(err)}`);
+    }
   }
 
   syncInjection(opts = {}) {
@@ -249,34 +624,73 @@ class ContinuityGuardApp {
       if (this.bodyEl) this.renderBody();
     };
 
+    const cancelIfDifferentChat = () => {
+      const live = getContextSafe();
+      const curId = live?.chatId ? String(live.chatId) : '';
+      if (this._autoReviewInFlight && curId !== this._autoReviewChatId) {
+        this._autoReviewCancel = true;
+        this.clearDraftShield();
+      }
+      refresh();
+    };
+
+    const cancelIfInFlight = () => {
+      if (this._autoReviewInFlight) {
+        this._autoReviewCancel = true;
+        this.clearDraftShield();
+      }
+      refresh();
+    };
+
     for (const evtName of [
       ev.APP_READY || 'app_ready',
       ev.SETTINGS_LOADED || 'settings_loaded',
       ev.CHAT_LOADED || 'chatLoaded',
-      ev.CHAT_CHANGED || 'chat_id_changed',
       ev.MESSAGE_SENT || 'message_sent',
-      ev.MESSAGE_EDITED || 'message_edited',
-      ev.MESSAGE_DELETED || 'message_deleted',
-      ev.MESSAGE_SWIPED || 'message_swiped',
       ev.MESSAGE_RECEIVED || 'message_received',
     ]) {
       es.on(evtName, refresh);
     }
 
+    es.on(ev.CHAT_CHANGED || 'chat_id_changed', cancelIfDifferentChat);
+    for (const evtName of [
+      ev.MESSAGE_EDITED || 'message_edited',
+      ev.MESSAGE_DELETED || 'message_deleted',
+      ev.MESSAGE_SWIPED || 'message_swiped',
+    ]) {
+      es.on(evtName, cancelIfInFlight);
+    }
+
     // Critical Swipe Hygiene: when regenerating the tail AI floor, exclude that tail floor
     // from the Continuity Ledger during THIS generation so the rejected swipe never leaks back!
     es.on(ev.GENERATION_STARTED || 'generation_started', (mode) => {
+      if (this._autoReviewInFlight) {
+        this._autoReviewCancel = true;
+        this.clearDraftShield();
+      }
+      this._lastGenMode = typeof mode === 'string' ? mode : 'normal';
       const isRegen = mode === 'regenerate' || mode === 'swipe';
-      this.syncInjection({ isRegenerating: isRegen });
+      if (!isRegen) this._oneShotCorrection = '';
+      this.syncInjection({
+        isRegenerating: isRegen,
+        oneShotCorrection: isRegen ? this._oneShotCorrection : '',
+      });
     });
 
     es.on(ev.GENERATION_STOPPED || 'generation_stopped', () => {
+      this._lastGenMode = null;
+      this._oneShotCorrection = '';
+      this._skipNextAutoReviewOnce = false;
       refresh();
     });
 
     es.on(ev.GENERATION_ENDED || 'generation_ended', () => {
+      this._oneShotCorrection = '';
       const report = this.syncInjection({ isRegenerating: false });
       if (this.bodyEl) this.renderBody();
+
+      // Hands-free Automatic Self-Check & Auto-Revise Pipeline (ON by default!)
+      void this.handleAutoReviewOnGenerationEnded(report);
 
       // Optional auto-distill every N new floors (off by default: everyNFloors === 0)
       const s = this.getSettings();
@@ -315,6 +729,14 @@ class ContinuityGuardApp {
     reg('cg-audit', async () => {
       const res = await this.handleAuditLatest();
       return res ? res.summary : '未完成核查';
+    });
+
+    reg('cg-revise', async () => {
+      const res = await this.handleAuditLatest();
+      if (!res) return '未完成核查';
+      if (res.verdict === 'clean') return `连续性良好：${res.summary}`;
+      const rev = await this.handleManualSurgicalRevise();
+      return rev ? `已自动定点修订第 #${rev.floorIndex} 楼` : '修订未完成';
     });
 
     reg('cg-pin', (_args, value) => {
@@ -398,6 +820,10 @@ class ContinuityGuardApp {
                 <input type="checkbox" data-cg-master />
                 <span>启用守护</span>
               </label>
+              <label class="st-cg-switch-label" title="每次 AI 回复完成后自动复检并在发现幻觉/矛盾时自动修订为定稿">
+                <input type="checkbox" data-cg-autoreview />
+                <span>🤖 自动审校定稿</span>
+              </label>
               <span class="st-cg-badge" data-cg-status-badge>初始化中…</span>
               <span class="st-cg-badge" data-cg-token-badge>~0 tok</span>
             </div>
@@ -443,6 +869,19 @@ class ContinuityGuardApp {
       this.renderBody();
     });
 
+    // Quick hands-free auto-review toggle
+    const autoCb = wrapper.querySelector('[data-cg-autoreview]');
+    if (autoCb) {
+      autoCb.checked = Boolean(this.getSettings().autoReview?.enabled);
+      autoCb.addEventListener('change', () => {
+        const s = this.getSettings();
+        s.autoReview.enabled = autoCb.checked;
+        this.saveSettings();
+        this.updateHeaderSummary();
+        if (this.activeTab === 'audit') this.renderBody();
+      });
+    }
+
     // Topbar buttons
     wrapper.querySelector('[data-cg-act="inspect"]')?.addEventListener('click', () => {
       void this.openInspector();
@@ -465,11 +904,16 @@ class ContinuityGuardApp {
     const r = this.injector.lastReport;
     const masterCb = this.rootEl.querySelector('[data-cg-master]');
     if (masterCb) masterCb.checked = Boolean(s.enabled);
+    const autoCb = this.rootEl.querySelector('[data-cg-autoreview]');
+    if (autoCb) autoCb.checked = Boolean(s.autoReview?.enabled);
 
     const statusBadge = this.rootEl.querySelector('[data-cg-status-badge]');
     const tokenBadge = this.rootEl.querySelector('[data-cg-token-badge]');
     if (statusBadge) {
-      if (!r || !r.allowed) {
+      if (this._autoReviewInFlight && this._autoReviewStage) {
+        statusBadge.textContent = `🤖 ${this._autoReviewStage.message}`;
+        statusBadge.className = 'st-cg-badge is-warn';
+      } else if (!r || !r.allowed) {
         statusBadge.textContent = r?.scopeReason || '未激活';
         statusBadge.className = 'st-cg-badge is-warn';
       } else {
@@ -496,7 +940,7 @@ class ContinuityGuardApp {
     const tabs = [
       { id: 'ledger', label: '📌 事实账本' },
       { id: 'protocol', label: '🛡️ 防幻觉规则' },
-      { id: 'audit', label: '🔍 幻觉核查' },
+      { id: 'audit', label: '🤖 自动审校/修订' },
       { id: 'branches', label: '🔀 分支/Swipe追踪' },
       { id: 'diagnostics', label: '🩺 失忆自检' },
     ];
@@ -914,24 +1358,103 @@ class ContinuityGuardApp {
   renderAuditTab(s, r) {
     const ledger = r.chatId ? this.getOrCreateChatLedger(r.chatId) : createEmptyChatLedger();
     const audit = ledger.lastAuditReport;
+    const lastRev = ledger.lastAutoRevision;
+    const ar = s.autoReview;
+    const modeOpts = Object.entries(AUTO_REVIEW_MODE_LABELS)
+      .map(
+        ([k, label]) =>
+          `<option value="${esc(k)}" ${ar.mode === k ? 'selected' : ''}>${esc(label)}</option>`,
+      )
+      .join('');
 
     this.bodyEl.innerHTML = `
       <div class="st-cg-card">
         <div class="st-cg-card-head">
-          <strong>🔍 最新 AI 回复 · 反幻觉与连续性复检</strong>
-          <button type="button" class="st-cg-btn is-primary" data-run-audit ${this.busyAudit ? 'disabled' : ''}>
-            ${this.busyAudit ? '正在对照前文审查…' : '🔍 立即核查最新回复'}
-          </button>
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-ar="enabled" ${ar.enabled ? 'checked' : ''} />
+            <strong>🤖 自动闭环审校与静默修正（每章生成后全自动运行）</strong>
+          </label>
+          <span class="st-cg-badge ${ar.enabled ? 'is-ok' : 'is-warn'}">${ar.enabled ? '全自动开启' : '已暂停'}</span>
         </div>
         <div class="st-cg-muted">
-          将最新 AI 回复的当前选定 Swipe 逐句对照前文正史与已锁定事实，自动揪出凭空编造的回忆/设定/道具以及时间地点或人物状态矛盾。
+          无需手动敲命令：每次 AI 写完新的一章后，自动对照前文正史与当前选定 Swipe 检查是否有无中生有或前后矛盾；<strong>没问题直接放行，发现问题则自动定点修正并替换成完美定稿</strong>（保留原稿文风与 <code>&lt;scene_time&gt;/&lt;now_plot&gt;/&lt;summary&gt;</code> 渲染标签，且随时可一键还原初稿）。
+        </div>
+        <div class="st-cg-grid-3">
+          <label class="st-cg-field" style="grid-column: span 2;">
+            <span class="st-cg-field-label">查出问题后的自动处理策略</span>
+            <select class="st-cg-select" data-ar="mode">${modeOpts}</select>
+          </label>
+          <label class="st-cg-field">
+            <span class="st-cg-field-label">最多自动修订轮次（防死循环）</span>
+            <select class="st-cg-select" data-ar="maxPasses">
+              <option value="1" ${Number(ar.maxPasses) === 1 ? 'selected' : ''}>1 轮（快速定稿 · 推荐）</option>
+              <option value="2" ${Number(ar.maxPasses) === 2 ? 'selected' : ''}>2 轮（修订后再复检一次）</option>
+            </select>
+          </label>
+        </div>
+        <div class="st-cg-grid-2">
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-ar="mask" ${ar.maskDraftWhileReviewing ? 'checked' : ''} />
+            <span>审校通过前暂遮初稿（直接看到最终定稿，随时可点「先看初稿」）</span>
+          </label>
+          <label class="st-cg-field">
+            <span class="st-cg-field-label">忽略短于 N 字的极短回复</span>
+            <input type="number" min="10" max="500" class="st-cg-input" data-ar="minChars" value="${ar.minCharsToAudit}" />
+          </label>
+        </div>
+      </div>
+
+      ${
+        lastRev
+          ? `
+        <div class="st-cg-card">
+          <div class="st-cg-card-head">
+            <strong>✨ 最近一次自动定稿记录 · 第 #${lastRev.floorIndex} 楼（Swipe ${lastRev.swipeId + 1}/${lastRev.swipeCount}）</strong>
+            <button type="button" class="st-cg-btn" data-undo-rev>↩ 还原为修订前初稿</button>
+          </div>
+          <div class="st-cg-banner is-ok">
+            已自动消除 <strong>${lastRev.hallucinations?.length || 0}</strong> 处无中生有、<strong>${lastRev.contradictions?.length || 0}</strong> 处前后矛盾。${esc(lastRev.summary || '')}
+          </div>
+          <details class="st-cg-details">
+            <summary>查看修订前初稿 vs 自动定稿对比</summary>
+            <div class="st-cg-diff-grid">
+              <div>
+                <div class="st-cg-field-label">修订前初稿（含幻觉/矛盾）</div>
+                <pre class="st-cg-pre">${esc(lastRev.originalText)}</pre>
+              </div>
+              <div>
+                <div class="st-cg-field-label">自动修正定稿（当前已呈现）</div>
+                <pre class="st-cg-pre">${esc(lastRev.revisedText)}</pre>
+              </div>
+            </div>
+          </details>
+        </div>
+      `
+          : ''
+      }
+
+      <div class="st-cg-card">
+        <div class="st-cg-card-head">
+          <strong>🔍 最新一次连续性审查报告</strong>
+          <div class="st-cg-row">
+            <button type="button" class="st-cg-btn is-primary" data-run-audit ${this.busyAudit ? 'disabled' : ''}>
+              ${this.busyAudit ? '正在对照前文审查…' : '🔍 手动重检最新楼'}
+            </button>
+            ${
+              audit?.verdict === 'issues'
+                ? `<button type="button" class="st-cg-btn is-primary" data-run-revise ${this.busyRevise ? 'disabled' : ''}>
+                    ${this.busyRevise ? '正在定点修订…' : '🛠️ 一键定点修订本楼'}
+                  </button>`
+                : ''
+            }
+          </div>
         </div>
         ${
           !audit
-            ? `<div class="st-cg-muted" style="margin-top:6px;">尚未运行核查，点击上方按钮即可对当前最新回复进行体检。</div>`
+            ? `<div class="st-cg-muted" style="margin-top:4px;">发送下一条对话后会自动生成首份审校报告，或点击右侧按钮立即手动体检当前最新回复。</div>`
             : `
           <div class="st-cg-banner ${audit.verdict === 'clean' ? 'is-ok' : 'is-warn'}">
-            <strong>${audit.verdict === 'clean' ? '✅ 连续性良好' : '⚠️ 发现疑似无中生有 / 前后矛盾'}</strong>
+            <strong>${audit.verdict === 'clean' ? '✅ 连续性良好' : '⚠️ 检测到疑似无中生有 / 前后矛盾'}</strong>
             · 目标：第 #${audit.targetFloorIndex} 楼（Swipe ${audit.targetSwipeId + 1}/${audit.targetSwipeCount}）
             <div style="margin-top:4px;">${esc(audit.summary)}</div>
           </div>
@@ -963,7 +1486,7 @@ class ContinuityGuardApp {
             <div class="st-cg-subhead">建议纠偏指令</div>
             <div class="st-cg-audit-row">${esc(audit.suggestedFix)}</div>
             <div class="st-cg-row">
-              <button type="button" class="st-cg-btn is-primary" data-fill-fix>填入底部输入框</button>
+              <button type="button" class="st-cg-btn" data-fill-fix>填入底部输入框</button>
               <button type="button" class="st-cg-btn" data-copy-fix>复制纠偏指令</button>
             </div>
           `
@@ -974,8 +1497,34 @@ class ContinuityGuardApp {
       </div>
     `;
 
+    // Bind auto-review settings controls
+    const bindAr = (key, fn) => {
+      const el = this.bodyEl.querySelector(`[data-ar="${key}"]`);
+      if (!el) return;
+      const evt = el.type === 'number' ? 'input' : 'change';
+      el.addEventListener(evt, () => {
+        fn(el);
+        this.saveSettings();
+        this.updateHeaderSummary();
+        if (key === 'enabled') this.renderBody();
+      });
+    };
+    bindAr('enabled', (el) => { s.autoReview.enabled = el.checked; });
+    bindAr('mode', (el) => { s.autoReview.mode = el.value; });
+    bindAr('maxPasses', (el) => { s.autoReview.maxPasses = Math.max(1, Math.min(2, Number(el.value) || 1)); });
+    bindAr('mask', (el) => { s.autoReview.maskDraftWhileReviewing = el.checked; });
+    bindAr('minChars', (el) => {
+      s.autoReview.minCharsToAudit = Math.max(10, Math.min(500, Number(el.value) || 60));
+    });
+
+    this.bodyEl.querySelector('[data-undo-rev]')?.addEventListener('click', () => {
+      void this.handleUndoLastAutoRevision();
+    });
     this.bodyEl.querySelector('[data-run-audit]')?.addEventListener('click', () => {
       void this.handleAuditLatest();
+    });
+    this.bodyEl.querySelector('[data-run-revise]')?.addEventListener('click', () => {
+      void this.handleManualSurgicalRevise();
     });
     this.bodyEl.querySelector('[data-fill-fix]')?.addEventListener('click', () => {
       if (audit?.suggestedFix && fillComposerInput(audit.suggestedFix)) {
