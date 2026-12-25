@@ -384,6 +384,281 @@ ${targetFloor.text}
 }
 
 /**
+ * Parses the single-pass `<cg_verdict> / <cg_summary> / <cg_issues> / <cg_revised_chapter>`
+ * XML-tagged output (immune to JSON quote/newline escaping issues in long novel chapters!).
+ * Also supports graceful JSON fallback if a model answered in JSON.
+ */
+export function parseOnePassAuditResponse(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) {
+    return {
+      verdict: 'clean',
+      summary: '审校模型返回为空，默认保留原稿。',
+      hallucinations: [],
+      contradictions: [],
+      revisedRaw: '',
+    };
+  }
+  const cleaned = s.replace(/<(think|thinking)\b[^>]*>[\s\S]*?<\/\1>/gi, '').trim();
+
+  const verdictMatch = cleaned.match(/<cg_verdict>\s*(clean|issues)\s*<\/cg_verdict>/i);
+  const summaryMatch = cleaned.match(/<cg_summary>([\s\S]*?)<\/cg_summary>/i);
+  const issuesMatch = cleaned.match(/<cg_issues>([\s\S]*?)<\/cg_issues>/i);
+  // Match closed <cg_revised_chapter>...</cg_revised_chapter>, or unclosed tail if EOF hit after opening tag
+  const revisedMatch =
+    cleaned.match(/<cg_revised_chapter>([\s\S]*?)<\/cg_revised_chapter>/i) ||
+    cleaned.match(/<cg_revised_chapter>([\s\S]+)$/i);
+
+  if (verdictMatch || revisedMatch || summaryMatch) {
+    const hallucinations = [];
+    const contradictions = [];
+    if (issuesMatch && issuesMatch[1].trim()) {
+      const parsedIssues = parseJsonFromLlmOutput(issuesMatch[1]);
+      const arr = Array.isArray(parsedIssues)
+        ? parsedIssues
+        : Array.isArray(parsedIssues?.issues)
+          ? parsedIssues.issues
+          : [];
+      for (const item of arr) {
+        if (!item || typeof item !== 'object') continue;
+        const type = String(item.type || '').toLowerCase();
+        const quote = String(item.quote || '').trim();
+        const detail = String(item.detail || item.reason || item.conflictsWith || '').trim();
+        if (!quote && !detail) continue;
+        if (type.includes('contradict') || item.conflictsWith) {
+          contradictions.push({ quote, conflictsWith: detail || '与前文正史冲突' });
+        } else {
+          hallucinations.push({ quote, reason: detail || '前文与设定未提及' });
+        }
+      }
+      // Graceful bullet-line fallback if the model listed issues as plain text inside <cg_issues>
+      if (hallucinations.length === 0 && contradictions.length === 0) {
+        const lines = issuesMatch[1]
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^[\s\-*•\d.、]+/, '').trim())
+          .filter((l) => l.length >= 4 && !/^[\[\]{}]+$/.test(l));
+        for (const line of lines.slice(0, 8)) {
+          if (/矛盾|冲突|违背/.test(line)) {
+            contradictions.push({ quote: '', conflictsWith: line });
+          } else {
+            hallucinations.push({ quote: '', reason: line });
+          }
+        }
+      }
+    }
+
+    const revisedRaw = revisedMatch ? revisedMatch[1].trim() : '';
+    const verdictRaw = verdictMatch ? verdictMatch[1].toLowerCase() : '';
+    const hasIssues =
+      verdictRaw === 'issues' ||
+      hallucinations.length > 0 ||
+      contradictions.length > 0 ||
+      (verdictRaw !== 'clean' && revisedRaw.length > 0);
+
+    return {
+      verdict: hasIssues ? 'issues' : 'clean',
+      summary: summaryMatch?.[1]?.trim()
+        ? summaryMatch[1].trim()
+        : hasIssues
+          ? `共发现 ${hallucinations.length} 处疑似无中生有、${contradictions.length} 处前后矛盾并已生成定稿。`
+          : '未发现明显无中生有或与前文矛盾之处，连续性良好。',
+      hallucinations,
+      contradictions,
+      revisedRaw,
+    };
+  }
+
+  // Fallback: JSON response
+  const jsonParsed = parseJsonFromLlmOutput(cleaned);
+  if (jsonParsed && typeof jsonParsed === 'object') {
+    const hallucinations = Array.isArray(jsonParsed.hallucinations)
+      ? jsonParsed.hallucinations.filter((x) => x && (x.quote || x.reason))
+      : [];
+    const contradictions = Array.isArray(jsonParsed.contradictions)
+      ? jsonParsed.contradictions.filter((x) => x && (x.quote || x.conflictsWith))
+      : [];
+    const revisedRaw =
+      typeof jsonParsed.revisedChapter === 'string'
+        ? jsonParsed.revisedChapter.trim()
+        : typeof jsonParsed.revisedText === 'string'
+          ? jsonParsed.revisedText.trim()
+          : '';
+    const hasIssues =
+      String(jsonParsed.verdict || '').toLowerCase() === 'issues' ||
+      hallucinations.length > 0 ||
+      contradictions.length > 0;
+    return {
+      verdict: hasIssues ? 'issues' : 'clean',
+      summary:
+        typeof jsonParsed.summary === 'string' && jsonParsed.summary.trim()
+          ? jsonParsed.summary.trim()
+          : hasIssues
+            ? '检测到疑似幻觉或矛盾。'
+            : '连续性良好。',
+      hallucinations,
+      contradictions,
+      revisedRaw,
+    };
+  }
+
+  return {
+    verdict: 'clean',
+    summary: '未解析到明确的幻觉/矛盾标记，已保持原稿不变。',
+    hallucinations: [],
+    contradictions: [],
+    revisedRaw: '',
+  };
+}
+
+/**
+ * Single-Pass Fast & Cost-Saving Audit-and-Revise ("审修合一 · 省钱提速版"):
+ * Performs continuity/hallucination audit AND (only if issues exist!) surgical chapter revision
+ * inside ONE single `ctx.generateRaw(...)` call — keeping total model calls per turn to AT MOST 2!
+ *
+ * - Clean chapter: model outputs ~40 tokens (`<cg_verdict>clean</cg_verdict>` + `<cg_summary>`) and stops immediately!
+ * - Issues found: model lists issues in `<cg_issues>` and immediately outputs the polished chapter in `<cg_revised_chapter>`.
+ */
+export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloors = 16 }) {
+  if (typeof ctx?.generateRaw !== 'function') {
+    throw new Error('当前宿主未提供 generateRaw 接口，无法执行审修合一复检。');
+  }
+  const branchState = buildActiveBranchState(chat, { excludeTailAssistant: false });
+  const visible = branchState.visibleFloors;
+  const lastAssistantIdx = [...visible].reverse().findIndex((f) => f.role === 'assistant');
+  if (lastAssistantIdx < 0) {
+    throw new Error('当前聊天中没有可供审校的 AI 回复楼层。');
+  }
+  const targetPos = visible.length - 1 - lastAssistantIdx;
+  const targetFloor = visible[targetPos];
+  const priorFloors = visible.slice(0, targetPos);
+
+  if (priorFloors.length === 0) {
+    const cleanReport = {
+      checkedAt: new Date().toISOString(),
+      targetFloorIndex: targetFloor.index,
+      targetSwipeId: targetFloor.swipeId,
+      targetSwipeCount: targetFloor.swipeCount,
+      verdict: 'clean',
+      summary: '该楼层为开场白（尚无更早楼层可供比对）。',
+      hallucinations: [],
+      contradictions: [],
+      suggestedFix: '',
+    };
+    return { auditReport: cleanReport, revision: null, revisionError: '' };
+  }
+
+  const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 600);
+  const pinnedText = (ledger?.pinnedFacts || [])
+    .filter((f) => f.enabled !== false)
+    .map((f) => `- ${f.text}`)
+    .join('\n');
+
+  const systemPrompt = `你是专业的小说连续性总审校兼定稿编辑。你需要在**一次输出内**同时完成“反幻觉审查”与“必要时的原地定点修订”。
+
+【审查标准（仅揪出真正的问题，绝不吹毛求疵）】
+1. **无中生有（hallucination）**：把前文从未提及的新事件、假回忆、凭空出现的道具/信物/约定/伤势/人物关系伪装成“早已发生的事实”。（正常的当下动作推进、合理的氛围与细节描写不算无中生有。）
+2. **前后矛盾（contradiction）**：时间/地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。
+
+【输出格式铁律（严格遵守标签）】
+- **情况 A：本章无明显无中生有或前后矛盾** —— 立刻输出以下两行后直接结束，不要复述正文，节省时间与额度：
+<cg_verdict>clean</cg_verdict>
+<cg_summary>一句话总结连续性良好</cg_summary>
+
+- **情况 B：确实存在无中生有或前后矛盾** —— 按以下 4 个标签顺序一次性输出问题清单与修正后的完整定稿：
+<cg_verdict>issues</cg_verdict>
+<cg_summary>一句话总结修正了什么问题</cg_summary>
+<cg_issues>
+[{"type":"hallucination","quote":"疑似无中生有原文片段","detail":"为何无中生有"},{"type":"contradiction","quote":"矛盾原文片段","detail":"与第#X楼哪条事实冲突"}]
+</cg_issues>
+<cg_revised_chapter>
+在此直接输出修正后的完整章节定稿
+</cg_revised_chapter>
+
+【定稿修订铁律（仅情况 B 适用）】
+1. **只改有问题之处**：保留原稿优秀的文笔、节奏、人物口吻与全部正常推进，不可大幅缩水或改写成提纲。
+2. **完整保留全部渲染标签**：若原稿包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\` 或 \`——状态追踪——\`，必须在 \`<cg_revised_chapter>\` 内原样保留相同标签格式，并同步修正 \`<summary>\` 与状态追踪。
+3. **纯净直出**：\`<cg_revised_chapter>\` 内严禁出现“好的我已修改”等元话语，不要用 \`\`\` 包裹整章。`;
+
+  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
+${priorTranscript}
+
+【待审校的本章全文（第 #${targetFloor.index} 楼 · Swipe ${targetFloor.swipeId + 1}/${targetFloor.swipeCount}）】
+${targetFloor.text}
+
+请严格按 <cg_verdict> 格式输出审校结果（无问题仅输出 clean + summary 两行即可；有问题则附上 issues 与完整定稿）：`;
+
+  const maxTokens = Math.min(
+    8192,
+    Math.max(2600, Math.ceil(estimateTokens(targetFloor.text) * 1.55) + 800),
+  );
+  const rawResp = await ctx.generateRaw({
+    systemPrompt,
+    prompt,
+    maxTokens,
+  });
+
+  const parsed = parseOnePassAuditResponse(rawResp);
+  const auditReport = {
+    checkedAt: new Date().toISOString(),
+    targetFloorIndex: targetFloor.index,
+    targetSwipeId: targetFloor.swipeId,
+    targetSwipeCount: targetFloor.swipeCount,
+    verdict: parsed.verdict,
+    summary: parsed.summary,
+    hallucinations: parsed.hallucinations,
+    contradictions: parsed.contradictions,
+    suggestedFix:
+      parsed.verdict === 'issues'
+        ? parsed.summary
+        : '',
+  };
+
+  if (ledger) {
+    ledger.lastAuditReport = auditReport;
+  }
+
+  if (parsed.verdict !== 'issues') {
+    return { auditReport, revision: null, revisionError: '' };
+  }
+
+  if (!parsed.revisedRaw) {
+    return {
+      auditReport,
+      revision: null,
+      revisionError: '模型标记存在问题但未输出 <cg_revised_chapter> 定稿，已保留原文（可在面板手动点「一键定点修订」）。',
+    };
+  }
+
+  const validated = validateRevisedChapter(targetFloor.text, parsed.revisedRaw);
+  if (!validated.ok) {
+    return {
+      auditReport,
+      revision: null,
+      revisionError: validated.reason,
+    };
+  }
+
+  // If the model produced text identical to the original, treat cleanly without unnecessary write
+  if (validated.text.trim() === targetFloor.text.trim()) {
+    auditReport.verdict = 'clean';
+    return { auditReport, revision: null, revisionError: '' };
+  }
+
+  return {
+    auditReport,
+    revision: {
+      originalText: targetFloor.text,
+      revisedText: validated.text,
+      floorIndex: targetFloor.index,
+      swipeId: targetFloor.swipeId,
+      swipeCount: targetFloor.swipeCount,
+      originalHash: targetFloor.hash,
+    },
+    revisionError: '',
+  };
+}
+
+/**
  * End-to-end Automatic Self-Check & Auto-Revise Pipeline ("自动审校 + 有问题自动修正后呈现完美一章").
  *
  * Designed to be invoked automatically on `GENERATION_ENDED`:
@@ -437,13 +712,17 @@ export async function runAutoReviewPipeline({
   for (let pass = 1; pass <= maxPasses; pass += 1) {
     if (isCancelled?.()) return { status: 'cancelled', lastAudit };
 
+    const isOnePass = cfg.mode === 'one_pass_revise';
     onStageChange?.({
       stage: 'auditing',
       pass,
       maxPasses,
       floorIndex: tail.index,
-      message:
-        pass === 1
+      message: isOnePass
+        ? pass === 1
+          ? '正在自动审校本章（无问题秒放行，有问题同一次直接出定稿）…'
+          : `正在进行第 ${pass} 轮审修合一复核…`
+        : pass === 1
           ? '正在自动复检本章连续性与幻觉…'
           : `正在进行第 ${pass} 轮定稿复核…`,
     });
@@ -453,6 +732,80 @@ export async function runAutoReviewPipeline({
     const curTail = curBranch.floorMap.get(tail.index);
     if (!curTail || curTail.swipeId !== tail.swipeId) {
       return { status: 'aborted_floor_changed', lastAudit };
+    }
+
+    // Fast & Cost-Saving Single-Pass Mode (at most 2 total LLM calls per turn!)
+    if (isOnePass) {
+      const onePass = await auditAndReviseOnePass({ chat: curChat, ledger, ctx });
+      lastAudit = onePass.auditReport;
+      if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+
+      if (lastAudit.verdict === 'clean') {
+        return {
+          status: totalRevisions > 0 ? 'revised_clean' : 'clean',
+          passes: pass,
+          revisions: totalRevisions,
+          mode: 'one_pass_revise',
+          lastAudit,
+          lastRevisionMeta,
+        };
+      }
+
+      if (!onePass.revision) {
+        return {
+          status: 'issues_reported_revision_skipped',
+          passes: pass,
+          revisions: totalRevisions,
+          mode: 'one_pass_revise',
+          reason: onePass.revisionError,
+          lastAudit,
+          lastRevisionMeta,
+        };
+      }
+
+      const rev = onePass.revision;
+      // Final safety check before mutating chat: ensure user didn't edit or swipe away during call!
+      const latestChat = getChat();
+      const latestBranch = buildActiveBranchState(latestChat, { excludeTailAssistant: false });
+      const latestTail = latestBranch.floorMap.get(tail.index);
+      if (!latestTail || latestTail.swipeId !== rev.swipeId || latestTail.hash !== rev.originalHash) {
+        return { status: 'aborted_floor_changed', lastAudit };
+      }
+
+      await applyRevisedText({
+        chatId,
+        floorIndex: rev.floorIndex,
+        swipeId: rev.swipeId,
+        revisedText: rev.revisedText,
+      });
+
+      totalRevisions += 1;
+      lastRevisionMeta = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: rev.floorIndex,
+        swipeId: rev.swipeId,
+        swipeCount: rev.swipeCount,
+        originalText: originalFirstDraft,
+        revisedText: rev.revisedText,
+        hallucinations: lastAudit.hallucinations || [],
+        contradictions: lastAudit.contradictions || [],
+        summary: lastAudit.summary,
+      };
+      if (ledger) {
+        ledger.lastAutoRevision = lastRevisionMeta;
+      }
+
+      if (pass >= maxPasses) {
+        return {
+          status: 'revised',
+          passes: pass,
+          revisions: totalRevisions,
+          mode: 'one_pass_revise',
+          lastAudit,
+          lastRevisionMeta,
+        };
+      }
+      continue;
     }
 
     lastAudit = await auditLatestReply({ chat: curChat, ledger, ctx });
@@ -487,7 +840,7 @@ export async function runAutoReviewPipeline({
       };
     }
 
-    // Default mode: 'surgical_revise'
+    // Two-step strict mode: 'surgical_revise' (audit call + revise call => up to 3 total calls)
     const issueCount =
       (lastAudit.hallucinations?.length || 0) + (lastAudit.contradictions?.length || 0);
     onStageChange?.({

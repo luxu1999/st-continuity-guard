@@ -6,7 +6,7 @@
 
 export const SETTINGS_KEY = 'st_continuity_guard';
 export const SLOT_PREFIX = 'st_continuity_guard_';
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 export const PROMPT_POSITION = {
   NONE: -1,
@@ -187,8 +187,13 @@ export function createDefaultSettings() {
     /** Automatic post-generation self-check & auto-revise loop ("直接看到完美的一章"). */
     autoReview: {
       enabled: true,
-      /** 'surgical_revise' (default, keeps prose/tags & edits only issues in-place) | 'regenerate_with_fix' | 'audit_only' */
-      mode: 'surgical_revise',
+      /**
+       * 'one_pass_revise' (default, fast & cheap: audit + revise in 1 single LLM call => at most 2 calls total)
+       * | 'surgical_revise' (2-step strict audit then revise => 2~3 calls total)
+       * | 'regenerate_with_fix'
+       * | 'audit_only'
+       */
+      mode: 'one_pass_revise',
       /** Temporarily mask the unchecked draft on that floor while auto-audit/revise is running (with instant reveal button). */
       maskDraftWhileReviewing: true,
       /** Maximum automatic revision passes per reply (1~2, hard-capped to prevent loops). */
@@ -271,9 +276,19 @@ export function normalizeSettings(raw) {
     },
     autoReview: {
       enabled: raw.autoReview?.enabled !== false,
-      mode: ['surgical_revise', 'regenerate_with_fix', 'audit_only'].includes(raw.autoReview?.mode)
-        ? raw.autoReview.mode
-        : def.autoReview.mode,
+      mode: (() => {
+        const prevVer = Number(raw.schemaVersion) || 1;
+        const rawMode = raw.autoReview?.mode;
+        // Seamless v1 -> v2 upgrade: migrate previous default 'surgical_revise' to faster 2-call 'one_pass_revise'
+        if (prevVer < 2 && rawMode === 'surgical_revise') {
+          return 'one_pass_revise';
+        }
+        return ['one_pass_revise', 'surgical_revise', 'regenerate_with_fix', 'audit_only'].includes(
+          rawMode,
+        )
+          ? rawMode
+          : def.autoReview.mode;
+      })(),
       maskDraftWhileReviewing: raw.autoReview?.maskDraftWhileReviewing !== false,
       maxPasses: Math.max(1, Math.min(2, Number(raw.autoReview?.maxPasses) || def.autoReview.maxPasses)),
       minCharsToAudit: Math.max(

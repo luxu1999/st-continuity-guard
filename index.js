@@ -40,7 +40,8 @@ const MASK_STYLE_ID = 'st_cg_draft_mask_style';
 const SHIELD_BAR_ID = 'st_cg_draft_shield_bar';
 
 const AUTO_REVIEW_MODE_LABELS = {
-  surgical_revise: '原地定点修订（推荐：保留文风与渲染标签，只修幻觉/矛盾）',
+  one_pass_revise: '审修合一 · 省钱提速版（推荐：最多共调用 2 次模型，无问题极速放行，有问题当场出定稿）',
+  surgical_revise: '两步精修 · 严格版（先查后改：无问题 2 次，有问题共 3 次模型调用）',
   regenerate_with_fix: '带纠偏指令自动重生成新 Swipe（消耗一次整章重生成）',
   audit_only: '仅自动核查并弹窗提醒（不改正文）',
 };
@@ -305,10 +306,14 @@ class ContinuityGuardApp {
     this._autoReviewInFlight = true;
     this._autoReviewCancel = false;
     this._autoReviewChatId = report.chatId;
+    const initialStageMsg =
+      s.autoReview.mode === 'one_pass_revise'
+        ? '正在自动审校本章（无问题秒放行，有问题同一次直接出定稿）…'
+        : '正在自动复检本章连续性与幻觉…';
     this._autoReviewStage = {
       stage: 'auditing',
       floorIndex: tail.index,
-      message: '正在自动复检本章连续性与幻觉…',
+      message: initialStageMsg,
     };
     this.updateHeaderSummary();
 
@@ -321,7 +326,7 @@ class ContinuityGuardApp {
       this.showDraftShield({
         floorIndex: tail.index,
         stage: 'auditing',
-        message: '正在自动复检本章连续性与幻觉…',
+        message: initialStageMsg,
         masked: maskCurrentlyVisible,
       });
 
@@ -364,14 +369,20 @@ class ContinuityGuardApp {
       this.syncInjection({ isRegenerating: false });
 
       if (res.status === 'clean') {
-        notify('success', `✅ 第 #${tail.index} 楼自动复检通过，剧情连贯无幻觉。`);
+        notify('success', `✅ 第 #${tail.index} 楼自动审校通过，剧情连贯无幻觉。`);
       } else if (res.status === 'revised' || res.status === 'revised_clean') {
         const fixedCount =
           (res.lastRevisionMeta?.hallucinations?.length || 0) +
           (res.lastRevisionMeta?.contradictions?.length || 0);
+        const modeTag = res.mode === 'one_pass_revise' ? '审修合一·共2次调用' : '定点精修';
         notify(
           'success',
-          `✨ 第 #${tail.index} 楼发现 ${fixedCount || 1} 处疑似无中生有/矛盾，已自动修订为定稿（面板可一键对比或还原初稿）。`,
+          `✨ 第 #${tail.index} 楼发现 ${fixedCount || 1} 处疑似无中生有/矛盾，已自动修订为定稿（${modeTag}，面板可对比或还原初稿）。`,
+        );
+      } else if (res.status === 'issues_reported_revision_skipped') {
+        notify(
+          'warning',
+          `⚠️ 第 #${tail.index} 楼检测到疑似幻觉/矛盾，但本次未写回定稿（${res.reason || '已保留原稿'}），可在面板一键手动修订。`,
         );
       } else if (res.status === 'issues_reported') {
         notify(

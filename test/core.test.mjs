@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   createDefaultSettings,
   createEmptyChatLedger,
+  normalizeSettings,
+  SCHEMA_VERSION,
 } from '../src/defaults.js';
 import {
   buildActiveBranchState,
@@ -16,6 +18,7 @@ import {
   distillActiveBranchFacts,
   auditLatestReply,
   validateRevisedChapter,
+  parseOnePassAuditResponse,
   runAutoReviewPipeline,
 } from '../src/auditor.js';
 
@@ -248,8 +251,9 @@ test('validateRevisedChapter preserves <scene_time>/<now_plot>/<summary> tags an
   assert.ok(truncatedRes.reason.includes('过短'));
 });
 
-test('runAutoReviewPipeline automatically detects hallucinations, surgically revises in-place, and stores undo snapshot', async () => {
+test('runAutoReviewPipeline (two-step surgical_revise) automatically detects hallucinations, surgically revises in-place, and stores undo snapshot', async () => {
   const settings = createDefaultSettings();
+  settings.autoReview.mode = 'surgical_revise';
   const chat = makeChatWithTenSwipes(2); // Active Swipe 3/10
   // Replace Swipe 3/10 with a long chapter containing a hallucinated "银钥匙"
   const originalDraft = `<scene_time>2026-09-17T14:12|星期四|昼|晴</scene_time>
@@ -305,8 +309,9 @@ test('runAutoReviewPipeline automatically detects hallucinations, surgically rev
   assert.equal(ledger.lastAutoRevision.originalText, originalDraft);
 });
 
-test('runAutoReviewPipeline aborts safely if user switches Swipe mid-revision (never overwrites wrong swipe)', async () => {
+test('runAutoReviewPipeline (two-step surgical_revise) aborts safely if user switches Swipe mid-revision (never overwrites wrong swipe)', async () => {
   const settings = createDefaultSettings();
+  settings.autoReview.mode = 'surgical_revise';
   const chat = makeChatWithTenSwipes(2); // Starts on Swipe 3/10
   const longText = `<now_plot>琴执行方案3交出信物3号，同时拿出了一把凭空捏造的银钥匙放在木桌上，四周骑士神情紧张地望向天空裂隙，狂风席卷广场吹得旗帜剧烈摆动，钟楼传出沉重回响。</now_plot>`;
   chat[2].mes = longText;
@@ -351,26 +356,25 @@ test('runAutoReviewPipeline aborts safely if user switches Swipe mid-revision (n
 
 test('runAutoReviewPipeline passes cleanly without modifying chat when no hallucinations exist', async () => {
   const settings = createDefaultSettings();
+  assert.equal(settings.autoReview.mode, 'one_pass_revise');
   const chat = makeChatWithTenSwipes(2);
   const cleanText = `<now_plot>琴执行方案3并交出信物3号，随后依照约定留在大教堂内静候日落，窗外狂风骤起，蒙德广场上的风车缓缓停转，骑士们严阵以待地注视着天际猩红的裂隙。</now_plot>`;
   chat[2].mes = cleanText;
   chat[2].swipes[2] = cleanText;
 
   let appliedCount = 0;
+  let llmCalls = 0;
   const result = await runAutoReviewPipeline({
     settings,
     chatId: 'chat-clean',
     getChat: () => chat,
     ledger: createEmptyChatLedger(),
     ctx: {
-      generateRaw: async () =>
-        JSON.stringify({
-          verdict: 'clean',
-          summary: '剧情连贯，未发现无中生有或矛盾。',
-          hallucinations: [],
-          contradictions: [],
-          suggestedFix: '',
-        }),
+      generateRaw: async () => {
+        llmCalls += 1;
+        return `<cg_verdict>clean</cg_verdict>
+<cg_summary>剧情连贯，未发现无中生有或矛盾。</cg_summary>`;
+      },
     },
     applyRevisedText: async () => {
       appliedCount += 1;
@@ -378,6 +382,114 @@ test('runAutoReviewPipeline passes cleanly without modifying chat when no halluc
   });
 
   assert.equal(result.status, 'clean');
+  assert.equal(llmCalls, 1, 'Clean check must take strictly 1 generateRaw call');
   assert.equal(appliedCount, 0);
   assert.equal(chat[2].mes, cleanText);
+});
+
+test('default one_pass_revise fixes hallucinations in strictly 1 generateRaw call (2 calls total) and preserves HTML/quotes/tags', async () => {
+  const settings = createDefaultSettings();
+  assert.equal(settings.autoReview.mode, 'one_pass_revise');
+  const chat = makeChatWithTenSwipes(2);
+  const originalDraft = `<scene_time>2026-09-17T14:12|星期四|昼|晴</scene_time>
+<now_plot>琴执行方案3交出信物3号，随后掏出“昨天藏好的银钥匙”高声宣告：“大家都听好了！”大教堂外狂风呼啸，猩红裂隙在天际微微颤动，骑士们严阵以待。</now_plot>
+<summary>琴执行方案3并掏出昨日银钥匙。</summary>`;
+  chat[2].mes = originalDraft;
+  chat[2].swipes[2] = originalDraft;
+
+  const ledger = createEmptyChatLedger();
+  let llmCalls = 0;
+  let appliedCount = 0;
+
+  const result = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-one-pass',
+    getChat: () => chat,
+    ledger,
+    ctx: {
+      generateRaw: async () => {
+        llmCalls += 1;
+        return `<think>发现银钥匙无中生有，直接定点修正</think>
+<cg_verdict>issues</cg_verdict>
+<cg_summary>删去了前文从未提及的“银钥匙”。</cg_summary>
+<cg_issues>
+[{"type":"hallucination","quote":"昨天藏好的银钥匙","detail":"前文仅提及方案3与信物3号"}]
+</cg_issues>
+<cg_revised_chapter>
+<scene_time>2026-09-17T14:12|星期四|昼|晴</scene_time>
+<now_plot>琴执行方案3郑重交出信物3号，随后按住佩剑高声宣告：“大家都听好了！”大教堂外狂风呼啸，猩红裂隙在天际微微颤动，骑士们严阵以待。</now_plot>
+<summary>琴执行方案3并交出信物3号。</summary>
+</cg_revised_chapter>`;
+      },
+    },
+    applyRevisedText: async (payload) => {
+      appliedCount += 1;
+      chat[payload.floorIndex].mes = payload.revisedText;
+      chat[payload.floorIndex].swipes[payload.swipeId] = payload.revisedText;
+    },
+  });
+
+  assert.equal(result.status, 'revised');
+  assert.equal(result.mode, 'one_pass_revise');
+  assert.equal(llmCalls, 1, 'One-pass audit+revise must use strictly 1 generateRaw call (2 total with main reply)');
+  assert.equal(appliedCount, 1);
+  assert.ok(!chat[2].mes.includes('银钥匙'), 'Hallucination must be removed');
+  assert.ok(chat[2].mes.includes('“大家都听好了！”'), 'Chinese quotes must remain intact without JSON escape failures');
+  assert.ok(chat[2].mes.includes('<scene_time>') && chat[2].mes.includes('<summary>'), 'Tags must stay intact');
+  assert.equal(ledger.lastAutoRevision.originalText, originalDraft);
+});
+
+test('one_pass_revise aborts safely if user switches Swipe mid-call, and schema v1->v2 auto-migrates default mode', async () => {
+  // 1. Schema v1 -> v2 auto-migration check
+  const migrated = normalizeSettings({
+    schemaVersion: 1,
+    autoReview: { enabled: true, mode: 'surgical_revise' },
+  });
+  assert.equal(migrated.schemaVersion, SCHEMA_VERSION);
+  assert.equal(migrated.autoReview.mode, 'one_pass_revise');
+
+  // Explicit v2 user preference for surgical_revise stays respected
+  const explicitV2 = normalizeSettings({
+    schemaVersion: 2,
+    autoReview: { enabled: true, mode: 'surgical_revise' },
+  });
+  assert.equal(explicitV2.autoReview.mode, 'surgical_revise');
+
+  // 2. Parse helper handles clean pass & bullet fallback cleanly
+  const parsedClean = parseOnePassAuditResponse('<cg_verdict>clean</cg_verdict>\n<cg_summary>无异常</cg_summary>');
+  assert.equal(parsedClean.verdict, 'clean');
+  assert.equal(parsedClean.summary, '无异常');
+
+  // 3. Mid-call swipe switch safety check
+  const settings = createDefaultSettings();
+  const chat = makeChatWithTenSwipes(2);
+  const draft = '<now_plot>琴拿出凭空出现的银钥匙交给了身旁骑士，大教堂内众人惊愕不已，窗外电闪雷鸣，狂风把彩绘玻璃吹得嗡嗡作响，空气紧张到了极点。</now_plot>';
+  chat[2].mes = draft;
+  chat[2].swipes[2] = draft;
+
+  let applied = 0;
+  const res = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-onepass-race',
+    getChat: () => chat,
+    ledger: createEmptyChatLedger(),
+    ctx: {
+      generateRaw: async () => {
+        // User switches swipe mid-call!
+        chat[2].swipe_id = 5;
+        chat[2].mes = chat[2].swipes[5];
+        return `<cg_verdict>issues</cg_verdict>
+<cg_summary>删除银钥匙</cg_summary>
+<cg_issues>[{"type":"hallucination","quote":"银钥匙","detail":"未出现"}]</cg_issues>
+<cg_revised_chapter><now_plot>琴按住佩剑看向身旁骑士，大教堂内众人神情凝重，窗外电闪雷鸣，狂风把彩绘玻璃吹得嗡嗡作响，空气紧张到了极点。</now_plot></cg_revised_chapter>`;
+      },
+    },
+    applyRevisedText: async () => {
+      applied += 1;
+    },
+  });
+
+  assert.equal(res.status, 'aborted_floor_changed');
+  assert.equal(applied, 0);
+  assert.ok(chat[2].mes.includes('方案6'));
 });
