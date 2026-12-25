@@ -12,7 +12,10 @@ import {
   reconcileLedgerWithBranch,
   saveDistilledFactsToLedger,
 } from '../src/activeBranch.js';
-import { extractLocalContinuitySnapshot } from '../src/localExtractor.js';
+import {
+  extractLocalContinuitySnapshot,
+  checkLocalTimelineAnomalies,
+} from '../src/localExtractor.js';
 import { ContinuityInjector } from '../src/injector.js';
 import {
   distillActiveBranchFacts,
@@ -633,4 +636,147 @@ test('runAutoReviewPipeline runs local markup repair with 0 LLM calls when autoR
   assert.ok(capturedPrompt.includes('静态扫描已检出的排版残缺'), 'Unresolved markup defects must be passed into the 2nd LLM call');
   assert.ok(chatB[4].mes.includes('</style>') && chatB[4].mes.includes('</div>') && chatB[4].mes.includes('<summary>'));
   assert.ok(ledgerB.lastAutoRevision.markupFixes.length >= 1);
+});
+
+test('localExtractor captures exact per-floor timeline/presence, flags time regression & day-night mismatch, and injector highlights secret privacy facts', () => {
+  const settings = createDefaultSettings();
+  const chat = [
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: `<scene_time>2026-09-17T14:00|星期四|昼|晴</scene_time>
+<now_plot>主角与角色C在密室单独会面，达成了秘密协议。</now_plot>
+<summary>主角与C在密室单独密谈。
+——状态追踪——
+地点：密室
+在场人物：魔王、C</summary>`,
+      swipes: [`<scene_time>2026-09-17T14:00|星期四|昼|晴</scene_time>
+<now_plot>主角与角色C在密室单独会面，达成了秘密协议。</now_plot>
+<summary>主角与C在密室单独密谈。
+——状态追踪——
+地点：密室
+在场人物：魔王、C</summary>`],
+      swipe_id: 0,
+    },
+    {
+      name: '魔王',
+      is_user: true,
+      is_system: false,
+      mes: '离开密室，去大厅见B和M。',
+      swipes: ['离开密室，去大厅见B和M。'],
+      swipe_id: 0,
+    },
+  ];
+
+  const ledger = createEmptyChatLedger();
+  ledger.pinnedFacts.push({
+    id: 'sec_1',
+    category: 'secret',
+    text: '仅主角与C知晓密室协议，B、M及其他角色完全不知情。',
+    enabled: true,
+    boundFloor: null,
+    boundSwipeId: null,
+    boundHash: null,
+  });
+  settings.chatLedgers['chat-privacy'] = ledger;
+
+  const injected = new Map();
+  const injector = new ContinuityInjector();
+  injector.sync(settings, {
+    chatId: 'chat-privacy',
+    chat,
+    setExtensionPrompt: (k, v) => {
+      if (v) injected.set(k, v);
+    },
+  });
+
+  const ledgerPrompt = injected.get('st_continuity_guard_ledger') || '';
+  assert.ok(ledgerPrompt.includes('信息隔离'), 'Secret privacy block must be highlighted');
+  assert.ok(ledgerPrompt.includes('2026-09-17 14:00 昼/晴'), 'Exact per-floor timestamp must appear in timeline');
+  assert.ok(ledgerPrompt.includes('地点:密室'), 'Scene location must appear in timeline');
+  assert.ok(ledgerPrompt.includes('在场:魔王、C'), 'Scene present characters must appear in timeline');
+
+  // Verify 0-cost local timeline anomaly detection (backward jump + 22:00 marked as 昼!)
+  const prior = buildActiveBranchState(chat).visibleFloors;
+  const badReply = {
+    index: 2,
+    role: 'assistant',
+    text: '<scene_time>2026-09-17T13:10|星期四|夜|晴</scene_time>\n<now_plot>大厅里风平浪静。</now_plot>',
+  };
+  const anomalies = checkLocalTimelineAnomalies(prior, badReply);
+  assert.ok(anomalies.some((a) => a.code === 'timeline_regression'), 'Must detect backward time jump');
+  assert.ok(anomalies.some((a) => a.code === 'timeline_period_mismatch'), 'Must detect 13:10 marked as 夜');
+});
+
+test('one_pass_revise catches god-view info_leak (B/M knowing secret scene A) & timeline_error in strictly 1 generateRaw call (2 total)', async () => {
+  const settings = createDefaultSettings();
+  const chat = [
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '<scene_time>2026-09-17T15:00|星期四|昼|晴</scene_time>\n<now_plot>密室中只有魔王与角色C在场，二人秘密约定午夜行动。</now_plot>\n<summary>魔王与C密谈。地点：密室 在场：魔王、C</summary>',
+      swipes: ['<scene_time>2026-09-17T15:00|星期四|昼|晴</scene_time>\n<now_plot>密室中只有魔王与角色C在场，二人秘密约定午夜行动。</now_plot>\n<summary>魔王与C密谈。地点：密室 在场：魔王、C</summary>'],
+      swipe_id: 0,
+    },
+    {
+      name: '魔王',
+      is_user: true,
+      is_system: false,
+      mes: '我独自来到大厅与B、M碰面。',
+      swipes: ['我独自来到大厅与B、M碰面。'],
+      swipe_id: 0,
+    },
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '<scene_time>2026-09-17T14:20|星期四|昼|晴</scene_time>\n<now_plot>大厅里灯火通明，角色B刚看到魔王便笑着开口：“听说你和C刚才在密室定下了午夜行动的秘密计划？”角色M也在一旁点头附和，窗外微风拂过走廊，大厅内气氛微妙。</now_plot>\n<summary>B和M提起密室计划。</summary>',
+      swipes: ['<scene_time>2026-09-17T14:20|星期四|昼|晴</scene_time>\n<now_plot>大厅里灯火通明，角色B刚看到魔王便笑着开口：“听说你和C刚才在密室定下了午夜行动的秘密计划？”角色M也在一旁点头附和，窗外微风拂过走廊，大厅内气氛微妙。</now_plot>\n<summary>B和M提起密室计划。</summary>'],
+      swipe_id: 0,
+    },
+  ];
+
+  let llmCalls = 0;
+  let capturedPrompt = '';
+  const ledger = createEmptyChatLedger();
+
+  const res = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-godview',
+    getChat: () => chat,
+    ledger,
+    ctx: {
+      generateRaw: async ({ prompt }) => {
+        llmCalls += 1;
+        capturedPrompt = prompt;
+        return `<cg_verdict>issues</cg_verdict>
+<cg_summary>修正了14:20时间倒流，并删去未在场角色B/M对密室秘密计划的上帝视角泄密台词。</cg_summary>
+<cg_issues>
+[
+  {"type":"timeline_error","quote":"2026-09-17T14:20","detail":"前文第#0楼已到15:00，本楼时间倒流"},
+  {"type":"info_leak","quote":"听说你和C刚才在密室定下了午夜行动的秘密计划","detail":"第#0楼仅魔王与C在密室，B和M并不在场且无人转告"}
+]
+</cg_issues>
+<cg_revised_chapter>
+<scene_time>2026-09-17T15:20|星期四|昼|晴</scene_time>
+<now_plot>大厅里灯火通明，角色B刚看到魔王便迎上前询问：“阁下刚才去了何处？我与M已经在此等候片刻了。”角色M也在一旁礼貌颔首，窗外微风拂过走廊，大厅内气氛平稳。</now_plot>
+<summary>地点：大厅 在场：魔王、B、M。B与M在大厅迎接魔王，对密室之事毫不知情。</summary>
+</cg_revised_chapter>`;
+      },
+    },
+    applyRevisedText: async (p) => {
+      chat[p.floorIndex].mes = p.revisedText;
+      chat[p.floorIndex].swipes[p.swipeId] = p.revisedText;
+    },
+  });
+
+  assert.equal(res.status, 'revised');
+  assert.equal(llmCalls, 1, 'Timeline + info_leak audit & fix must stay strictly 1 generateRaw call (2 total!)');
+  assert.ok(capturedPrompt.includes('时间倒流'), 'Local 0-cost timeline regression warning must be passed to reviser');
+  assert.ok(chat[2].mes.includes('2026-09-17T15:20'), 'Time must be corrected forward');
+  assert.ok(!chat[2].mes.includes('午夜行动的秘密计划'), 'God-view leak must be eliminated');
+  assert.equal(ledger.lastAutoRevision.infoLeaks.length, 1);
+  assert.equal(ledger.lastAutoRevision.timelineErrors.length, 1);
 });

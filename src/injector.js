@@ -57,15 +57,29 @@ export function buildLedgerPromptText({
   }
   sections.push({ priority: 0, text: headerLines.join('\n') });
 
-  // Priority 1: User-pinned immutable facts (highest priority)
+  // Priority 1: User-pinned immutable facts (highest priority), with Privacy/Information-Isolation highlighted!
   if (cfg.includePinnedFacts && reconciled.activePinned.length > 0) {
-    const lines = ['【玩家锁定 · 绝对不可违背的既定事实】'];
-    for (const pf of reconciled.activePinned) {
-      const cat = CATEGORY_LABEL_MAP.get(pf.category) || pf.category;
-      const floorHint = typeof pf.boundFloor === 'number' ? `[#${pf.boundFloor}] ` : '';
-      lines.push(`- (${cat}) ${floorHint}${pf.text}`);
+    const secretPins = reconciled.activePinned.filter((pf) => pf.category === 'secret');
+    const normalPins = reconciled.activePinned.filter((pf) => pf.category !== 'secret');
+
+    if (secretPins.length > 0) {
+      const sLines = ['【🔒 信息隔离 · 仅限特定知情者知晓（未在场/未获告知的角色严禁提前知道！）】'];
+      for (const pf of secretPins) {
+        const floorHint = typeof pf.boundFloor === 'number' ? `[#${pf.boundFloor}] ` : '';
+        sLines.push(`- ${floorHint}${pf.text}`);
+      }
+      sections.push({ priority: 1, text: sLines.join('\n') });
     }
-    sections.push({ priority: 1, text: lines.join('\n') });
+
+    if (normalPins.length > 0) {
+      const lines = ['【玩家锁定 · 绝对不可违背的既定事实】'];
+      for (const pf of normalPins) {
+        const cat = CATEGORY_LABEL_MAP.get(pf.category) || pf.category;
+        const floorHint = typeof pf.boundFloor === 'number' ? `[#${pf.boundFloor}] ` : '';
+        lines.push(`- (${cat}) ${floorHint}${pf.text}`);
+      }
+      sections.push({ priority: 1, text: lines.join('\n') });
+    }
   }
 
   // Priority 2: Latest scene time & structured status tracking from active branch
@@ -104,12 +118,16 @@ export function buildLedgerPromptText({
     sections.push({ priority: 4, text: lines.join('\n') });
   }
 
-  // Priority 5: Recent active-branch floor timeline / summaries
+  // Priority 5: Exact floor-by-floor timeline + scene presence (prevents time drift & god-view leaks!)
   if (cfg.includeLocalSummaries && localSnapshot.recentSummaries.length > 0) {
-    const lines = ['【近期剧情事件脉络（严格对应当前选定页）】'];
+    const lines = ['【近期逐楼精确时间轴与在场记录（防时间错乱 · 仅当时在场者知晓对应事件）】'];
     for (const s of localSnapshot.recentSummaries) {
       const tag = formatFloorTag(s.floorIndex, s.swipeId, s.swipeCount);
-      lines.push(`- [${tag}] ${s.text}`);
+      const metaParts = [tag];
+      if (s.sceneTime) metaParts.push(s.sceneTime);
+      if (s.location) metaParts.push(`地点:${s.location}`);
+      if (s.presentChars) metaParts.push(`在场:${s.presentChars}`);
+      lines.push(`- [${metaParts.join(' | ')}] ${s.text}`);
     }
     sections.push({ priority: 5, text: lines.join('\n') });
   }

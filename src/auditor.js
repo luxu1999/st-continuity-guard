@@ -7,7 +7,13 @@
 
 import { FACT_CATEGORIES, estimateTokens } from './defaults.js';
 import { buildActiveBranchState, saveDistilledFactsToLedger } from './activeBranch.js';
-import { stripNonNarrativeMarkup, extractSummaryBlock, extractSceneTime } from './localExtractor.js';
+import {
+  stripNonNarrativeMarkup,
+  extractSummaryBlock,
+  extractSceneTime,
+  extractSceneLocationAndPresence,
+  checkLocalTimelineAnomalies,
+} from './localExtractor.js';
 import {
   inferExpectedMarkupProfile,
   inspectAndRepairMarkup,
@@ -52,6 +58,7 @@ function buildCompactTranscript(visibleFloors, maxFloors = 24, maxCharsPerFloor 
       const roleLabel = f.role === 'user' ? `玩家(${f.name})` : `角色/叙事(${f.name})`;
       const time = extractSceneTime(f.text);
       const summary = extractSummaryBlock(f.text);
+      const { location, presentChars } = extractSceneLocationAndPresence(f.text, summary, '');
       const narrative = stripNonNarrativeMarkup(f.text);
       let body = narrative;
       if (body.length > maxCharsPerFloor) {
@@ -61,6 +68,8 @@ function buildCompactTranscript(visibleFloors, maxFloors = 24, maxCharsPerFloor 
       }
       const extras = [];
       if (time) extras.push(`[时间:${time}]`);
+      if (location) extras.push(`[地点:${location}]`);
+      if (presentChars) extras.push(`[在场人物:${presentChars}]`);
       if (summary) extras.push(`[该楼摘要:${summary.slice(0, 260)}]`);
       return `=== 第 #${f.index} 楼 | ${roleLabel}${swipeNote} ${extras.join(' ')} ===\n${body}`;
     })
@@ -87,11 +96,11 @@ export async function distillActiveBranchFacts({ chat, ledger, ctx, maxFloors = 
     .map((f) => `- ${f.text}`)
     .join('\n');
 
-  const systemPrompt = `你是严谨的剧情档案员，只负责从给定的“当前选定分支对话记录”中提取**已经明确发生的客观事实**，用于防止后续回复遗忘前文或无中生有。
+  const systemPrompt = `你是严谨的剧情档案员，只负责从给定的“当前选定分支对话记录”中提取**已经明确发生的客观事实**，用于防止后续回复遗忘前文、记错时间或出现上帝视角泄密。
 要求：
 1. 绝对不要编造任何对话里没写出来的设定或推论。
-2. 每条事实必须极度精炼（15~65 字），并且必须准确标注它来自哪一楼（整数 \`sourceFloor\`，对应标题里的 \`#数字\`）。
-3. 分类 \`category\` 仅允许取以下 5 个值之一：\`state\`（时空与在场状态）、\`promise\`（约定/交易/规则）、\`character\`（人物关系与伤势状态）、\`item\`（关键物品与线索）、\`world\`（已确立的剧情事实）。
+2. 每条事实必须极度精炼（15~70 字），准确标注来源楼层（整数 \`sourceFloor\`，对应标题里的 \`#数字\`）；涉及场景事件时务必写明**精确时间与当时在场人员**。
+3. 分类 \`category\` 仅允许取以下 6 个值之一：\`state\`（时空与在场状态）、\`secret\`（仅限特定在场者知晓的私密事件/秘密，必须写明“仅XX在场知情，其余人不知情”）、\`promise\`（约定/交易/规则）、\`character\`（人物关系与伤势状态）、\`item\`（关键物品与线索）、\`world\`（已确立的剧情事实）。
 4. 最多输出 18 条最核心、最容易被遗忘的硬事实，严格按 JSON 返回，不要输出多余寒暄。`;
 
   const prompt = `${existingPinned ? `【玩家已手动锁定的事实（避免重复）】\n${existingPinned}\n\n` : ''}【当前选定分支对话记录（仅包含每楼当前选中版本）】\n${transcript}\n\n请严格返回如下 JSON 格式：
@@ -181,12 +190,20 @@ export async function auditLatestReply({ chat, ledger, ctx, maxHistoryFloors = 1
     .map((f) => `- ${f.text}`)
     .join('\n');
 
-  const systemPrompt = `你是严苛的文本连续性与反幻觉审校员。请将「待核查的最新回复」逐句对照「前文正史记录」与「已锁定事实」，专门揪出两类问题：
+  const localTimelineAnomalies = checkLocalTimelineAnomalies(priorFloors, targetFloor);
+  const timelineWarning =
+    localTimelineAnomalies.length > 0
+      ? `【本地时间轴静态检测发现的异常】\n${localTimelineAnomalies.map((a) => `- ${a.summary}：${a.detail}`).join('\n')}\n\n`
+      : '';
+
+  const systemPrompt = `你是严苛的文本连续性、时间轴与反上帝视角审校员。请将「待核查的最新回复」逐句对照「前文正史记录」与「已锁定事实」，专门揪出四类问题：
 1. **无中生有（hallucinations）**：最新回复里把前文从未提及的新事件、假回忆、凭空出现的道具/约定/伤势/人物关系伪装成“早已发生的事实”。（正常的当下动作推进、自然环境细节不算无中生有。）
-2. **前后矛盾（contradictions）**：时间/地点错乱、不在场人物突然插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。
+2. **前后矛盾（contradictions）**：地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。
+3. **上帝视角泄密 / 越权知情（infoLeaks）**：某前文场景仅有特定人物（如主角与角色 C）在场，而未在场的其他角色（如 B、M）在缺乏明确转告、物证或窃听铺垫的情况下，竟然知晓、提及或暗指该场景发生的对话、决定或秘密！
+4. **时间细节错误（timelineErrors）**：时间无故倒流、昼夜标记与时钟时刻矛盾、把几分钟/几小时前错说成“昨天/前几天”、或时间跨度与前文各楼 \`<scene_time>\` 冲突。
 严格返回 JSON，不要输出多余解释。`;
 
-  const prompt = `${pinnedText ? `【已锁定事实】\n${pinnedText}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
+  const prompt = `${pinnedText ? `【已锁定事实】\n${pinnedText}\n\n` : ''}${timelineWarning}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
 ${priorTranscript}
 
 【待核查的最新回复（第 #${targetFloor.index} 楼 · Swipe ${targetFloor.swipeId + 1}/${targetFloor.swipeCount}）】
@@ -201,6 +218,12 @@ ${targetClean.slice(0, 3200)}
   ],
   "contradictions": [
     { "quote": "矛盾的原文片段", "conflictsWith": "与前文第#X楼哪条事实冲突" }
+  ],
+  "infoLeaks": [
+    { "quote": "越权知情的台词/描写片段", "detail": "哪个未在场角色知道了哪一楼仅限特定人在场的事" }
+  ],
+  "timelineErrors": [
+    { "quote": "时间错乱的片段或时间头", "detail": "与前文第#X楼的时间有何冲突" }
   ],
   "suggestedFix": "若存在问题，给出一句可直接发给AI或用于重生成的精简纠偏提示；若无问题则留空字符串"
 }`;
@@ -218,9 +241,22 @@ ${targetClean.slice(0, 3200)}
   const contradictions = Array.isArray(parsed?.contradictions)
     ? parsed.contradictions.filter((x) => x && (x.quote || x.conflictsWith))
     : [];
+  const infoLeaks = Array.isArray(parsed?.infoLeaks)
+    ? parsed.infoLeaks.filter((x) => x && (x.quote || x.detail))
+    : [];
+  const timelineErrors = Array.isArray(parsed?.timelineErrors)
+    ? parsed.timelineErrors.filter((x) => x && (x.quote || x.detail))
+    : [];
+  for (const a of localTimelineAnomalies) {
+    if (!timelineErrors.some((t) => (t.detail || '').includes(a.summary))) {
+      timelineErrors.push({ quote: a.summary, detail: a.detail });
+    }
+  }
   const hasIssues =
     hallucinations.length > 0 ||
     contradictions.length > 0 ||
+    infoLeaks.length > 0 ||
+    timelineErrors.length > 0 ||
     String(parsed?.verdict || '').toLowerCase() === 'issues';
 
   const report = {
@@ -233,10 +269,12 @@ ${targetClean.slice(0, 3200)}
       typeof parsed?.summary === 'string' && parsed.summary.trim()
         ? parsed.summary.trim()
         : hasIssues
-          ? `共发现 ${hallucinations.length} 处疑似无中生有、${contradictions.length} 处前后矛盾。`
-          : '未发现明显无中生有或与前文矛盾之处，连续性良好。',
+          ? `共发现 ${hallucinations.length} 处无中生有、${contradictions.length} 处矛盾、${infoLeaks.length} 处上帝视角泄密、${timelineErrors.length} 处时间错误。`
+          : '未发现明显幻觉、时间错误或上帝视角泄密，连续性良好。',
     hallucinations,
     contradictions,
+    infoLeaks,
+    timelineErrors,
     suggestedFix: typeof parsed?.suggestedFix === 'string' ? parsed.suggestedFix.trim() : '',
   };
 
@@ -344,6 +382,12 @@ export async function reviseReplyWithFindings({
   }
   for (const c of auditReport.contradictions || []) {
     issueLines.push(`- 【前后矛盾】原文「${c.quote || ''}」→ 冲突：${c.conflictsWith || ''}`);
+  }
+  for (const l of auditReport.infoLeaks || []) {
+    issueLines.push(`- 【上帝视角泄密/越权知情】原文「${l.quote || ''}」→ 问题：${l.detail || ''}（必须改为该角色不知情时的合理反应！）`);
+  }
+  for (const t of auditReport.timelineErrors || []) {
+    issueLines.push(`- 【时间细节错误】原文「${t.quote || ''}」→ 问题：${t.detail || ''}（必须修正 <scene_time> 及正文时间表述！）`);
   }
   for (const m of auditReport.markupIssues || []) {
     issueLines.push(`- 【前端代码/排版标签残缺】${m.quote ? `片段「${m.quote}」→ ` : ''}${m.detail || ''}`);
@@ -463,6 +507,8 @@ export function parseOnePassAuditResponse(raw) {
       summary: '审校模型返回为空，默认保留原稿。',
       hallucinations: [],
       contradictions: [],
+      infoLeaks: [],
+      timelineErrors: [],
       markupIssues: [],
       revisedRaw: '',
     };
@@ -480,6 +526,8 @@ export function parseOnePassAuditResponse(raw) {
   if (verdictMatch || revisedMatch || summaryMatch) {
     const hallucinations = [];
     const contradictions = [];
+    const infoLeaks = [];
+    const timelineErrors = [];
     const markupIssues = [];
     if (issuesMatch && issuesMatch[1].trim()) {
       const parsedIssues = parseJsonFromLlmOutput(issuesMatch[1]);
@@ -496,6 +544,10 @@ export function parseOnePassAuditResponse(raw) {
         if (!quote && !detail) continue;
         if (type.includes('markup') || type.includes('html') || type.includes('code') || type.includes('format')) {
           markupIssues.push({ quote, detail: detail || '前端代码或排版标签不完整' });
+        } else if (type.includes('leak') || type.includes('privacy') || type.includes('god') || type.includes('knowledge')) {
+          infoLeaks.push({ quote, detail: detail || '未在场角色越权知晓了不该知道的场景内容' });
+        } else if (type.includes('time') || type.includes('clock') || type.includes('date')) {
+          timelineErrors.push({ quote, detail: detail || '时间细节或先后跨度与前文时间轴冲突' });
         } else if (type.includes('contradict') || item.conflictsWith) {
           contradictions.push({ quote, conflictsWith: detail || '与前文正史冲突' });
         } else {
@@ -503,7 +555,13 @@ export function parseOnePassAuditResponse(raw) {
         }
       }
       // Graceful bullet-line fallback if the model listed issues as plain text inside <cg_issues>
-      if (hallucinations.length === 0 && contradictions.length === 0 && markupIssues.length === 0) {
+      if (
+        hallucinations.length === 0 &&
+        contradictions.length === 0 &&
+        infoLeaks.length === 0 &&
+        timelineErrors.length === 0 &&
+        markupIssues.length === 0
+      ) {
         const lines = issuesMatch[1]
           .split(/\r?\n/)
           .map((l) => l.replace(/^[\s\-*•\d.、]+/, '').trim())
@@ -511,6 +569,10 @@ export function parseOnePassAuditResponse(raw) {
         for (const line of lines.slice(0, 8)) {
           if (/标签|排版|html|代码|闭合|style|now_plot|scene_time/i.test(line)) {
             markupIssues.push({ quote: '', detail: line });
+          } else if (/泄密|上帝视角|不在场|越权|知情/.test(line)) {
+            infoLeaks.push({ quote: '', detail: line });
+          } else if (/时间|倒流|昼夜|时刻|昨天|日期/.test(line)) {
+            timelineErrors.push({ quote: '', detail: line });
           } else if (/矛盾|冲突|违背/.test(line)) {
             contradictions.push({ quote: '', conflictsWith: line });
           } else {
@@ -526,6 +588,8 @@ export function parseOnePassAuditResponse(raw) {
       verdictRaw === 'issues' ||
       hallucinations.length > 0 ||
       contradictions.length > 0 ||
+      infoLeaks.length > 0 ||
+      timelineErrors.length > 0 ||
       markupIssues.length > 0 ||
       (verdictRaw !== 'clean' && revisedRaw.length > 0);
 
@@ -534,10 +598,12 @@ export function parseOnePassAuditResponse(raw) {
       summary: summaryMatch?.[1]?.trim()
         ? summaryMatch[1].trim()
         : hasIssues
-          ? `共发现 ${hallucinations.length} 处疑似无中生有、${contradictions.length} 处前后矛盾、${markupIssues.length} 处前端代码/标签残缺并已生成定稿。`
-          : '未发现明显无中生有、前后矛盾或前端代码残缺，连续性与排版良好。',
+          ? `共发现 ${hallucinations.length + contradictions.length + infoLeaks.length + timelineErrors.length + markupIssues.length} 处剧情/时间/视角或排版问题并已生成定稿。`
+          : '未发现明显幻觉、时间错乱、上帝视角泄密或排版残缺，连续性良好。',
       hallucinations,
       contradictions,
+      infoLeaks,
+      timelineErrors,
       markupIssues,
       revisedRaw,
     };
@@ -552,6 +618,12 @@ export function parseOnePassAuditResponse(raw) {
     const contradictions = Array.isArray(jsonParsed.contradictions)
       ? jsonParsed.contradictions.filter((x) => x && (x.quote || x.conflictsWith))
       : [];
+    const infoLeaks = Array.isArray(jsonParsed.infoLeaks)
+      ? jsonParsed.infoLeaks.filter((x) => x && (x.quote || x.detail))
+      : [];
+    const timelineErrors = Array.isArray(jsonParsed.timelineErrors)
+      ? jsonParsed.timelineErrors.filter((x) => x && (x.quote || x.detail))
+      : [];
     const markupIssues = Array.isArray(jsonParsed.markupIssues)
       ? jsonParsed.markupIssues.filter((x) => x && (x.quote || x.detail))
       : [];
@@ -565,6 +637,8 @@ export function parseOnePassAuditResponse(raw) {
       String(jsonParsed.verdict || '').toLowerCase() === 'issues' ||
       hallucinations.length > 0 ||
       contradictions.length > 0 ||
+      infoLeaks.length > 0 ||
+      timelineErrors.length > 0 ||
       markupIssues.length > 0;
     return {
       verdict: hasIssues ? 'issues' : 'clean',
@@ -572,10 +646,12 @@ export function parseOnePassAuditResponse(raw) {
         typeof jsonParsed.summary === 'string' && jsonParsed.summary.trim()
           ? jsonParsed.summary.trim()
           : hasIssues
-            ? '检测到疑似幻觉、矛盾或前端代码残缺。'
+            ? '检测到疑似幻觉、时间错误、上帝视角泄密或前端代码残缺。'
             : '连续性与排版良好。',
       hallucinations,
       contradictions,
+      infoLeaks,
+      timelineErrors,
       markupIssues,
       revisedRaw,
     };
@@ -586,6 +662,8 @@ export function parseOnePassAuditResponse(raw) {
     summary: '未解析到明确的幻觉/矛盾标记，已保持原稿不变。',
     hallucinations: [],
     contradictions: [],
+    infoLeaks: [],
+    timelineErrors: [],
     markupIssues: [],
     revisedRaw: '',
   };
@@ -641,42 +719,52 @@ export async function auditAndReviseOnePass({
   const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 600);
   const pinnedText = (ledger?.pinnedFacts || [])
     .filter((f) => f.enabled !== false)
-    .map((f) => `- ${f.text}`)
+    .map((f) => `${f.category === 'secret' ? '- [🔒信息隔离·仅限知情者] ' : '- '}${f.text}`)
     .join('\n');
   const markupNote = buildMarkupPromptNote(markupCheck);
   const checkMarkupEnabled = Boolean(markupCheck);
+  const localTimelineAnomalies = checkLocalTimelineAnomalies(priorFloors, {
+    ...targetFloor,
+    text: workingTargetText,
+  });
+  const timelineNote =
+    localTimelineAnomalies.length > 0
+      ? `【本地时间轴静态扫描已检出的异常（必须一并修正！）】\n${localTimelineAnomalies.map((a) => `- [${a.summary}] ${a.detail}`).join('\n')}`
+      : '';
 
-  const systemPrompt = `你是专业的小说连续性总审校兼定稿编辑。你需要在**一次输出内**同时完成“反幻觉审查”${checkMarkupEnabled ? '、“前端排版标签/代码完整性审查”' : ''}与“必要时的原地定点修订”。
+  const systemPrompt = `你是专业的小说连续性、时间轴与防上帝视角总审校兼定稿编辑。你需要在**一次输出内**同时完成“反幻觉审查”、“精确时间轴与防上帝视角泄密审查”${checkMarkupEnabled ? '、“前端排版标签/代码完整性审查”' : ''}与“必要时的原地定点修订”。
 
 【审查标准（仅揪出真正的问题，绝不吹毛求疵）】
 1. **无中生有（hallucination）**：把前文从未提及的新事件、假回忆、凭空出现的道具/信物/约定/伤势/人物关系伪装成“早已发生的事实”。（正常的当下动作推进、合理的氛围与细节描写不算无中生有。）
-2. **前后矛盾（contradiction）**：时间/地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。${
+2. **前后矛盾（contradiction）**：地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。
+3. **上帝视角泄密 / 越权知情（info_leak）**：前文某场景仅有特定人物（如主角与 C）在场，而**当时不在场的角色（如 B、M）**在缺乏明确转告、物证或窃听铺垫的情况下，竟然知晓、提及、默认或暗指该场景的对话、决定或私密事件！必须改为该角色处于“不知情”状态的合理反应。
+4. **时间细节错误（timeline_error）**：时间无故倒流、\`<scene_time>\` 与前文时间轴冲突、昼夜标记与时钟时刻矛盾（如 22:00 写昼）、或把几分钟/几小时前的事错说成“昨天/数日前”。${
     checkMarkupEnabled
-      ? '\n3. **前端代码与排版标签残缺（markup）**：若下方静态扫描已检出缺失/残缺的预设标签（如 `<scene_time>`、`<now_plot>`、`<summary>`、`<action>`）或未闭合/截断的 HTML/CSS/```html``` 代码块，必须判定为 `issues` 并在 `<cg_revised_chapter>` 中完整修复！'
+      ? '\n5. **前端代码与排版标签残缺（markup）**：若下方静态扫描已检出缺失/残缺的预设标签（如 `<scene_time>`、`<now_plot>`、`<summary>`、`<action>`）或未闭合/截断的 HTML/CSS/```html``` 代码块，必须判定为 `issues` 并在 `<cg_revised_chapter>` 中完整修复！'
       : ''
   }
 
 【输出格式铁律（严格遵守标签）】
-- **情况 A：本章无明显无中生有、前后矛盾${checkMarkupEnabled ? '且前端代码/排版标签完整无缺' : ''}** —— 立刻输出以下两行后直接结束，不要复述正文，节省时间与额度：
+- **情况 A：本章无明显幻觉、矛盾、时间错误、上帝视角泄密${checkMarkupEnabled ? '且前端代码/排版标签完整无缺' : ''}** —— 立刻输出以下两行后直接结束，不要复述正文，节省时间与额度：
 <cg_verdict>clean</cg_verdict>
-<cg_summary>一句话总结连续性与排版良好</cg_summary>
+<cg_summary>一句话总结连续性、时间轴与视角隔离良好</cg_summary>
 
-- **情况 B：确实存在无中生有、前后矛盾${checkMarkupEnabled ? '或前端代码/标签残缺' : ''}** —— 按以下 4 个标签顺序一次性输出问题清单与修正后的完整定稿：
+- **情况 B：确实存在上述任一问题** —— 按以下 4 个标签顺序一次性输出问题清单与修正后的完整定稿：
 <cg_verdict>issues</cg_verdict>
 <cg_summary>一句话总结修正了什么问题</cg_summary>
 <cg_issues>
-[{"type":"hallucination","quote":"疑似无中生有原文片段","detail":"为何无中生有"},{"type":"contradiction","quote":"矛盾原文片段","detail":"与第#X楼哪条事实冲突"}${checkMarkupEnabled ? ',{"type":"markup","quote":"残缺标签或HTML片段","detail":"缺失了什么闭合标签或结构"}' : ''}]
+[{"type":"hallucination|contradiction|info_leak|timeline_error${checkMarkupEnabled ? '|markup' : ''}","quote":"有问题的原文片段","detail":"具体错在哪（与第#X楼哪条时间/在场人员/事实冲突）"}]
 </cg_issues>
 <cg_revised_chapter>
 在此直接输出修正后的完整章节定稿
 </cg_revised_chapter>
 
 【定稿修订铁律（仅情况 B 适用）】
-1. **只改有问题之处**：保留原稿优秀的文笔、节奏、人物口吻与全部正常推进，不可大幅缩水或改写成提纲。
+1. **只改有问题之处**：保留原稿优秀的文笔、节奏、人物口吻与全部正常推进，不可大幅缩水或改写成提纲；若发生上帝视角泄密，删改越权台词让未在场角色表现为自然不知情；若时间出错，同步修正 \`<scene_time>\`、正文时间表述与 \`<summary>\`。
 2. **完整保留并修复全部渲染标签与前端代码**：若原稿或前文骨架包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\`、\`——状态追踪——\` 或内嵌 HTML/CSS/\`\`\`html\`\`\` 前端卡片，必须在 \`<cg_revised_chapter>\` 内保证全部标签成对闭合、语法完整，并同步修正 \`<summary>\` 与状态追踪。
 3. **纯净直出**：\`<cg_revised_chapter>\` 内严禁出现“好的我已修改”等元话语，不要用 \`\`\` 包裹整章。`;
 
-  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}${markupNote ? `${markupNote}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
+  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}${timelineNote ? `${timelineNote}\n\n` : ''}${markupNote ? `${markupNote}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本；留意每楼时间、地点与在场人物）】
 ${priorTranscript}
 
 【待审校的本章全文（第 #${targetFloor.index} 楼 · Swipe ${targetFloor.swipeId + 1}/${targetFloor.swipeCount}）】
@@ -704,6 +792,8 @@ ${workingTargetText}
     summary: parsed.summary,
     hallucinations: parsed.hallucinations,
     contradictions: parsed.contradictions,
+    infoLeaks: parsed.infoLeaks || [],
+    timelineErrors: parsed.timelineErrors || [],
     markupIssues: parsed.markupIssues || [],
     suggestedFix: parsed.verdict === 'issues' ? parsed.summary : '',
   };
@@ -1068,6 +1158,8 @@ export async function runAutoReviewPipeline({
         revisedText: rev.revisedText,
         hallucinations: lastAudit.hallucinations || [],
         contradictions: lastAudit.contradictions || [],
+        infoLeaks: lastAudit.infoLeaks || [],
+        timelineErrors: lastAudit.timelineErrors || [],
         markupFixes,
         summary: lastAudit.summary,
       };
@@ -1167,6 +1259,8 @@ export async function runAutoReviewPipeline({
     const issueCount =
       (lastAudit.hallucinations?.length || 0) +
       (lastAudit.contradictions?.length || 0) +
+      (lastAudit.infoLeaks?.length || 0) +
+      (lastAudit.timelineErrors?.length || 0) +
       (lastAudit.markupIssues?.length || 0);
     onStageChange?.({
       stage: 'revising',
@@ -1216,6 +1310,8 @@ export async function runAutoReviewPipeline({
       revisedText: rev.revisedText,
       hallucinations: lastAudit.hallucinations || [],
       contradictions: lastAudit.contradictions || [],
+      infoLeaks: lastAudit.infoLeaks || [],
+      timelineErrors: lastAudit.timelineErrors || [],
       markupFixes,
       summary: lastAudit.summary,
     };

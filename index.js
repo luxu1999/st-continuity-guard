@@ -405,11 +405,13 @@ class ContinuityGuardApp {
         const fixedCount =
           (res.lastRevisionMeta?.hallucinations?.length || 0) +
           (res.lastRevisionMeta?.contradictions?.length || 0) +
+          (res.lastRevisionMeta?.infoLeaks?.length || 0) +
+          (res.lastRevisionMeta?.timelineErrors?.length || 0) +
           (res.lastRevisionMeta?.markupFixes?.length || 0);
         const modeTag = res.mode === 'one_pass_revise' ? '审修合一·共2次调用' : '定点精修';
         notify(
           'success',
-          `✨ 第 #${tail.index} 楼已自动修正 ${fixedCount || 1} 处幻觉/矛盾或排版代码残缺（${modeTag}，面板可对比或还原）。`,
+          `✨ 第 #${tail.index} 楼已自动修正 ${fixedCount || 1} 处幻觉/时间/泄密或排版问题（${modeTag}，面板可对比或还原）。`,
         );
       } else if (res.status === 'issues_reported_revision_skipped') {
         notify(
@@ -899,6 +901,36 @@ class ContinuityGuardApp {
       notify('success', `已锁定既定事实：${text}`);
       return `已锁定：${text}`;
     });
+
+    reg('cg-secret', (_args, value) => {
+      const text = String(value ?? '').trim();
+      const liveCtx = getContextSafe();
+      const chatId = liveCtx?.chatId ? String(liveCtx.chatId) : '';
+      if (!chatId) {
+        notify('warning', '请先打开一个聊天后再添加信息隔离记录。');
+        return '未打开聊天';
+      }
+      if (!text) {
+        notify('info', '用法：/cg-secret 仅主角与C在密室知晓此事，B、M及其他角色完全不知情');
+        return '请输入需信息隔离的私密事实';
+      }
+      const ledger = this.getOrCreateChatLedger(chatId);
+      ledger.pinnedFacts.unshift({
+        id: `sec_${Date.now()}`,
+        category: 'secret',
+        text,
+        enabled: true,
+        boundFloor: null,
+        boundSwipeId: null,
+        boundHash: null,
+        createdAt: new Date().toISOString(),
+      });
+      this.saveSettings();
+      this.syncInjection();
+      this.renderBody();
+      notify('success', `🔒 已添加信息隔离规则（防上帝视角）：${text}`);
+      return `已锁定信息隔离：${text}`;
+    });
   }
 
   mountExtensionsMenuShortcuts() {
@@ -937,35 +969,36 @@ class ContinuityGuardApp {
 
     const wrapper = document.createElement('div');
     wrapper.id = ROOT_ID;
-    wrapper.className = 'inline-drawer';
     wrapper.innerHTML = `
-      <div class="inline-drawer-toggle inline-drawer-header">
-        <b>🧭 Continuity Guard · 剧情连续性与防幻觉守护</b>
-        <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
-      </div>
-      <div class="inline-drawer-content">
-        <div class="st-cg-root">
-          <div class="st-cg-topbar">
-            <div class="st-cg-status-line">
-              <label class="st-cg-switch-label">
-                <input type="checkbox" data-cg-master />
-                <span>启用守护</span>
-              </label>
-              <label class="st-cg-switch-label" title="每次 AI 回复完成后自动复检并在发现幻觉/矛盾时自动修订为定稿">
-                <input type="checkbox" data-cg-autoreview />
-                <span>🤖 自动审校定稿</span>
-              </label>
-              <span class="st-cg-badge" data-cg-status-badge>初始化中…</span>
-              <span class="st-cg-badge" data-cg-token-badge>~0 tok</span>
+      <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+          <b>🧭 Continuity Guard · 剧情连续性与防幻觉守护</b>
+          <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+          <div class="st-cg-root">
+            <div class="st-cg-topbar">
+              <div class="st-cg-status-line">
+                <label class="st-cg-switch-label">
+                  <input type="checkbox" data-cg-master />
+                  <span>启用守护</span>
+                </label>
+                <label class="st-cg-switch-label" title="每次 AI 回复完成后自动复检并在发现幻觉/矛盾/泄密/代码残缺时自动修订为定稿">
+                  <input type="checkbox" data-cg-autoreview />
+                  <span>🤖 自动审校定稿</span>
+                </label>
+                <span class="st-cg-badge" data-cg-status-badge>初始化中…</span>
+                <span class="st-cg-badge" data-cg-token-badge>~0 tok</span>
+              </div>
+              <div class="st-cg-actions">
+                <button type="button" class="st-cg-btn" data-cg-act="inspect">👁 查看注入</button>
+                <button type="button" class="st-cg-btn" data-cg-act="distill">✨ AI 整理账本</button>
+                <button type="button" class="st-cg-btn is-primary" data-cg-act="audit">🔍 核查最新回复</button>
+              </div>
             </div>
-            <div class="st-cg-actions">
-              <button type="button" class="st-cg-btn" data-cg-act="inspect">👁 查看注入</button>
-              <button type="button" class="st-cg-btn" data-cg-act="distill">✨ AI 整理账本</button>
-              <button type="button" class="st-cg-btn is-primary" data-cg-act="audit">🔍 核查最新回复</button>
-            </div>
+            <div class="st-cg-tabs" data-cg-tabs></div>
+            <div class="st-cg-body" data-cg-body></div>
           </div>
-          <div class="st-cg-tabs" data-cg-tabs></div>
-          <div class="st-cg-body" data-cg-body></div>
         </div>
       </div>
     `;
@@ -974,19 +1007,23 @@ class ContinuityGuardApp {
     this.rootEl = wrapper;
     this.bodyEl = wrapper.querySelector('[data-cg-body]');
 
-    // Drawer toggle click
+    // Let the host's native `.inline-drawer-toggle` delegation open/close the accordion cleanly
+    // (never toggle `contentEl.style.display` here, otherwise bubbling causes an immediate open+close!).
+    // Only refresh panel contents on the next frame after the host opens the drawer.
+    const drawerEl = wrapper.querySelector('.inline-drawer');
     const toggleBtn = wrapper.querySelector('.inline-drawer-toggle');
     const contentEl = wrapper.querySelector('.inline-drawer-content');
-    const iconEl = wrapper.querySelector('.inline-drawer-icon');
     toggleBtn?.addEventListener('click', () => {
-      const open = contentEl.style.display !== 'none' && contentEl.style.display !== '';
-      contentEl.style.display = open ? 'none' : 'block';
-      iconEl?.classList.toggle('down', open);
-      iconEl?.classList.toggle('up', !open);
-      if (!open) {
-        this.syncInjection();
-        this.renderBody();
-      }
+      window.requestAnimationFrame(() => {
+        const isNowOpen =
+          drawerEl?.classList.contains('rst-drawer-open') ||
+          contentEl?.style.display === 'block' ||
+          contentEl?.style.display === 'flex';
+        if (isNowOpen) {
+          this.syncInjection();
+          this.renderBody();
+        }
+      });
     });
 
     // Master switch
@@ -1189,11 +1226,11 @@ class ContinuityGuardApp {
           }
           ${
             local.recentSummaries.length > 0
-              ? `<div class="st-cg-subhead">近期剧情脉络（严格按每楼当前选中 Swipe 实时抽取，共 ${local.recentSummaries.length} 条）</div>` +
+              ? `<div class="st-cg-subhead">⏱️ 近期逐楼精确时间轴与在场记录（严格按当前选中 Swipe 实时抽取，共 ${local.recentSummaries.length} 条）</div>` +
                 local.recentSummaries
                   .map(
                     (item) =>
-                      `<div class="st-cg-mini-line"><span class="st-cg-badge">#${item.floorIndex}${item.swipeCount > 1 ? `·页${item.swipeId + 1}/${item.swipeCount}` : ''}</span> ${esc(item.text)}</div>`,
+                      `<div class="st-cg-mini-line"><span class="st-cg-badge">#${item.floorIndex}${item.swipeCount > 1 ? `·页${item.swipeId + 1}/${item.swipeCount}` : ''}</span>${item.sceneTime ? ` <span class="st-cg-badge is-ok">⏱ ${esc(item.sceneTime)}</span>` : ''}${item.location ? ` <span class="st-cg-badge">📍 ${esc(item.location)}</span>` : ''}${item.presentChars ? ` <span class="st-cg-badge">👥 ${esc(item.presentChars)}</span>` : ''} ${esc(item.text)}</div>`,
                   )
                   .join('')
               : ''
@@ -1588,7 +1625,7 @@ class ContinuityGuardApp {
             <button type="button" class="st-cg-btn" data-undo-rev>↩ 还原为修订前初稿</button>
           </div>
           <div class="st-cg-banner is-ok">
-            已自动处理 <strong>${lastRev.hallucinations?.length || 0}</strong> 处无中生有、<strong>${lastRev.contradictions?.length || 0}</strong> 处前后矛盾、<strong>${lastRev.markupFixes?.length || 0}</strong> 处前端代码/标签残缺。${esc(lastRev.summary || '')}
+            已自动处理 <strong>${lastRev.hallucinations?.length || 0}</strong> 处无中生有、<strong>${lastRev.contradictions?.length || 0}</strong> 处前后矛盾、<strong>${lastRev.infoLeaks?.length || 0}</strong> 处上帝视角泄密、<strong>${lastRev.timelineErrors?.length || 0}</strong> 处时间错误、<strong>${lastRev.markupFixes?.length || 0}</strong> 处前端代码残缺。${esc(lastRev.summary || '')}
           </div>
           ${
             lastRev.markupFixes?.length
@@ -1656,6 +1693,28 @@ class ContinuityGuardApp {
                   .map(
                     (c) =>
                       `<div class="st-cg-audit-row"><div><strong>原文：</strong>「${esc(c.quote)}」</div><div class="st-cg-muted"><strong>冲突：</strong>${esc(c.conflictsWith)}</div></div>`,
+                  )
+                  .join('')
+              : ''
+          }
+          ${
+            audit.infoLeaks?.length
+              ? `<div class="st-cg-subhead">🔒 上帝视角泄密 / 越权知情（${audit.infoLeaks.length} 处）</div>` +
+                audit.infoLeaks
+                  .map(
+                    (l) =>
+                      `<div class="st-cg-audit-row">${l.quote ? `<div><strong>原文：</strong>「${esc(l.quote)}」</div>` : ''}<div class="st-cg-muted"><strong>泄密点：</strong>${esc(l.detail)}</div></div>`,
+                  )
+                  .join('')
+              : ''
+          }
+          ${
+            audit.timelineErrors?.length
+              ? `<div class="st-cg-subhead">⏱️ 时间细节错误（${audit.timelineErrors.length} 处）</div>` +
+                audit.timelineErrors
+                  .map(
+                    (t) =>
+                      `<div class="st-cg-audit-row">${t.quote ? `<div><strong>原文：</strong>「${esc(t.quote)}」</div>` : ''}<div class="st-cg-muted"><strong>时间冲突：</strong>${esc(t.detail)}</div></div>`,
                   )
                   .join('')
               : ''

@@ -6,7 +6,7 @@
 
 export const SETTINGS_KEY = 'st_continuity_guard';
 export const SLOT_PREFIX = 'st_continuity_guard_';
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export const PROMPT_POSITION = {
   NONE: -1,
@@ -35,19 +35,30 @@ export const ROLE_LABELS = {
 
 export const FACT_CATEGORIES = [
   { id: 'state', label: '时空与在场状态' },
+  { id: 'secret', label: '🔒 信息隔离 / 仅限知情者' },
   { id: 'promise', label: '约定 / 交易 / 规则' },
   { id: 'character', label: '人物关系与伤势状态' },
   { id: 'item', label: '关键物品与线索' },
   { id: 'world', label: '已确立的剧情事实' },
 ];
 
-export const DEFAULT_CONTINUITY_PROTOCOL = `[剧情连续性与防幻觉铁律 · Continuity Guard]
+const LEGACY_CONTINUITY_PROTOCOL_V1 = `[剧情连续性与防幻觉铁律 · Continuity Guard]
 在你构思与撰写本轮回复前，必须严格遵守以下五项约束：
 1. **先查证前文再落笔**：严格对照前文对话历史、世界书与下方「当前选定分支 · 前文事实账本」，精确沿用已确立的时间、地点、在场与不在场人员、人物位置/姿态/伤势/衣物、物品归属与关系进展。
 2. **严禁无中生有（反幻觉红线）**：绝不允许凭空捏造前文与世界书中从未出现过的“历史回忆、昨日约定、莫名出现的道具/信物、临时编造的亲友或隐藏势力、凭空多出或消失的伤势/限制”；也不允许擅自改写、抹除或倒转前文已经发生的事实结果。
 3. **严格以当前生效分支为唯一正史**：仅以当前聊天记录与事实账本中呈现的内容为准；严禁引入未发生过的臆想分支或自相矛盾的设定。
 4. **未知信息克制处理**：若当前互动触及前文和世界书均未交代的细节，优先通过角色自然发问、试探、观察或合理留白处理，绝不能把临时编造的设定伪装成“早已确立的前文事实”。
 5. **落笔前连续性自检**：① 不在场角色不能突然现身插话；② 已交出/毁坏/遗失的物品不能凭空再用；③ 上轮已做出的决定、承诺、情绪低谷或身体状态不可在缺少新事件的情况下凭空重置。`;
+
+export const DEFAULT_CONTINUITY_PROTOCOL = `[剧情连续性、精确时间轴与防上帝视角铁律 · Continuity Guard]
+在你构思与撰写本轮回复前，必须严格遵守以下七项约束：
+1. **先查证前文再落笔**：严格对照前文对话历史、世界书与下方「当前选定分支 · 前文事实账本」，精确沿用已确立的时间、地点、在场与不在场人员、人物位置/姿态/伤势/衣物、物品归属与关系进展。
+2. **严禁无中生有（反幻觉红线）**：绝不允许凭空捏造前文与世界书中从未出现过的“历史回忆、昨日约定、莫名出现的道具/信物、临时编造的亲友或隐藏势力、凭空多出或消失的伤势/限制”；也不允许擅自改写、抹除或倒转前文已经发生的事实结果。
+3. **严格以当前生效分支为唯一正史**：仅以当前聊天记录与事实账本中呈现的内容为准；严禁引入未发生过的臆想分支或自相矛盾的设定。
+4. **精确时间轴铁律（防时间错乱）**：严格核对下方逐楼时间轴中的日期、星期、具体时刻、昼夜与天气；自然顺延时间跨度，严禁时间无故倒流、昼夜与时钟矛盾，或把“几分钟/几小时前”错写成“昨天/多日前”。
+5. **角色信息差与视角隔离红线（严禁上帝视角泄密）**：严格区分“叙述者/读者看到的全局记录”与“单个角色亲身经历的情报”。若场景 A 仅有主角与角色 C 等特定人员在场，未在场的角色（如 B、M）**绝对不得知晓、提及、默认或暗指**场景 A 的对话与私密事件——除非后续正史中明确写出了当面转告、可见痕迹/物证或已确立的窃听/情报渠道。让任意角色开口前，必须先核对“她当时是否在场、信息从何而来”。
+6. **未知信息克制处理**：若当前互动触及前文和世界书均未交代的细节，优先通过角色自然发问、试探、观察或合理留白处理，绝不能把临时编造的设定伪装成“早已确立的前文事实”。
+7. **落笔前连续性自检**：① 不在场角色不能突然现身插话，也不能未卜先知；② 已交出/毁坏/遗失的物品不能凭空再用；③ 上轮已做出的决定、承诺、情绪低谷或身体状态不可在缺少新事件的情况下凭空重置。`;
 
 export function estimateTokens(text) {
   const s = String(text ?? '');
@@ -232,10 +243,15 @@ export function normalizeSettings(raw) {
     enabled: raw.enabled !== false,
     protocol: {
       enabled: raw.protocol?.enabled !== false,
-      content:
-        typeof raw.protocol?.content === 'string' && raw.protocol.content.trim()
-          ? raw.protocol.content
-          : def.protocol.content,
+      content: (() => {
+        const prevVer = Number(raw.schemaVersion) || 1;
+        const c = typeof raw.protocol?.content === 'string' ? raw.protocol.content : '';
+        // Seamless v1/v2 -> v3 upgrade: upgrade untouched built-in protocol to include Timeline + Anti-God-View rules
+        if (prevVer < 3 && (!c.trim() || c.trim() === LEGACY_CONTINUITY_PROTOCOL_V1.trim())) {
+          return def.protocol.content;
+        }
+        return c.trim() ? c : def.protocol.content;
+      })(),
       position:
         typeof raw.protocol?.position === 'number' ? raw.protocol.position : def.protocol.position,
       depth: Number.isFinite(Number(raw.protocol?.depth))
