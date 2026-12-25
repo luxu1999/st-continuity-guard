@@ -21,6 +21,10 @@ import {
   parseOnePassAuditResponse,
   runAutoReviewPipeline,
 } from '../src/auditor.js';
+import {
+  inferExpectedMarkupProfile,
+  inspectAndRepairMarkup,
+} from '../src/markupGuard.js';
 
 function makeChatWithTenSwipes(activeSwipeId) {
   const tenSwipes = Array.from({ length: 10 }, (_, idx) =>
@@ -492,4 +496,141 @@ test('one_pass_revise aborts safely if user switches Swipe mid-call, and schema 
   assert.equal(res.status, 'aborted_floor_changed');
   assert.equal(applied, 0);
   assert.ok(chat[2].mes.includes('方案6'));
+});
+
+test('markupGuard locally repairs missing </now_plot>, missing <now_plot> wrapper, <scene_time> T, and unclosed ```html``` fences with 0 LLM calls', () => {
+  const priorFloors = [
+    {
+      index: 2,
+      role: 'assistant',
+      text: `<scene_time>2026-09-17T14:00|星期四|昼|晴</scene_time>
+<now_plot>前文正文内容非常完整。</now_plot>
+<summary>前文摘要。</summary>`,
+    },
+  ];
+  const profile = inferExpectedMarkupProfile(priorFloors);
+  assert.deepEqual(profile.expectedTags, ['scene_time', 'now_plot', 'summary']);
+
+  // Case 1: Model forgot `<now_plot>...</now_plot>` wrapper completely AND omitted `T` in `<scene_time>` AND forgot `</summary>`
+  const sloppyDraft = `<scene_time>2026-09-17 15:30|星期四|昼|多云</scene_time>
+狂风在蒙德城上空呼啸，琴握紧佩剑仰望黑曜石王座，大教堂的钟声在云层之下低沉回荡，众骑士严阵以待。
+<summary>琴在蒙德城外继续对峙。`;
+
+  const check1 = inspectAndRepairMarkup(sloppyDraft, profile, { localAutoRepair: true });
+  assert.equal(check1.locallyFixed, true);
+  assert.equal(check1.unresolvedIssues.length, 0);
+  assert.ok(check1.repairedText.includes('<scene_time>2026-09-17T15:30|星期四|昼|多云</scene_time>'));
+  assert.ok(check1.repairedText.includes('<now_plot>') && check1.repairedText.includes('</now_plot>'));
+  assert.ok(check1.repairedText.includes('</summary>'));
+
+  // Case 2: Unclosed ```html fence with 1 missing </div> -> repaired locally cleanly!
+  const unclosedHtmlFence = `正文完成。\n\`\`\`html\n<div class="card"><p>HP: 100</p>\n`;
+  const check2 = inspectAndRepairMarkup(unclosedHtmlFence, null, { localAutoRepair: true });
+  assert.equal(check2.locallyFixed, true);
+  assert.equal(check2.unresolvedIssues.length, 0);
+  assert.ok(check2.repairedText.includes('</div>'));
+  assert.ok(check2.repairedText.trim().endsWith('```'));
+
+  // Case 3: Complex broken HTML (unclosed <style> / mid-tag truncation) -> escalated to unresolvedIssues!
+  const brokenComplex = `<now_plot>正文</now_plot>\n\`\`\`html\n<style>.card { color: red;\n<div class="card\n`;
+  const check3 = inspectAndRepairMarkup(brokenComplex, null, { localAutoRepair: true });
+  assert.ok(check3.unresolvedIssues.length >= 1);
+  assert.equal(check3.unresolvedIssues[0].code, 'broken_html_structure');
+});
+
+test('runAutoReviewPipeline runs local markup repair with 0 LLM calls when autoReview is OFF, and piggybacks complex markup into existing 2nd call when ON', async () => {
+  // Part A: autoReview OFF + markupGuard ON -> 0 generateRaw calls!
+  const settingsOff = createDefaultSettings();
+  settingsOff.autoReview.enabled = false;
+  settingsOff.markupGuard.enabled = true;
+
+  const chatA = [
+    ...makeChatWithTenSwipes(2),
+    { name: '魔王', is_user: true, is_system: false, mes: '继续。', swipes: ['继续。'], swipe_id: 0 },
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '<scene_time>2026-09-17 16:00|星期四|昼|阴</scene_time>\n<now_plot>琴举剑警戒着天空，狂风吹乱了她的金发，大教堂门前的石阶在雷光中泛白，骑士们列队守护城门。\n<summary>琴在城门警戒。</summary>',
+      swipes: ['<scene_time>2026-09-17 16:00|星期四|昼|阴</scene_time>\n<now_plot>琴举剑警戒着天空，狂风吹乱了她的金发，大教堂门前的石阶在雷光中泛白，骑士们列队守护城门。\n<summary>琴在城门警戒。</summary>'],
+      swipe_id: 0,
+    },
+  ];
+  let llmCallsA = 0;
+  const ledgerA = createEmptyChatLedger();
+  const resA = await runAutoReviewPipeline({
+    settings: settingsOff,
+    chatId: 'chat-markup-local',
+    getChat: () => chatA,
+    ledger: ledgerA,
+    ctx: {
+      generateRaw: async () => {
+        llmCallsA += 1;
+        return '';
+      },
+    },
+    applyRevisedText: async (p) => {
+      chatA[p.floorIndex].mes = p.revisedText;
+      chatA[p.floorIndex].swipes[p.swipeId] = p.revisedText;
+    },
+  });
+  assert.equal(resA.status, 'markup_fixed_locally');
+  assert.equal(llmCallsA, 0, 'Local markup repair must make ZERO extra LLM calls');
+  assert.ok(chatA[4].mes.includes('</now_plot>'));
+  assert.ok(chatA[4].mes.includes('2026-09-17T16:00'));
+
+  // Part B: autoReview ON (one_pass_revise) + markupGuard ON with complex missing <summary> + broken HTML ->
+  // strictly 1 generateRaw call (2 total with main reply!) receives the markup defects & repairs both!
+  const settingsOn = createDefaultSettings();
+  const chatB = [
+    ...makeChatWithTenSwipes(2),
+    { name: '魔王', is_user: true, is_system: false, mes: '展示状态。', swipes: ['展示状态。'], swipe_id: 0 },
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '<scene_time>2026-09-17T16:10|星期四|昼|阴</scene_time>\n<now_plot>琴紧握信物3号凝视天际，狂风吹拂大教堂的尖顶，骑士们屏息等待下一步指示，空气里弥漫着雷暴前的压迫感。</now_plot>\n```html\n<style>.hud{color:gold;\n<div class="hud">状态',
+      swipes: ['<scene_time>2026-09-17T16:10|星期四|昼|阴</scene_time>\n<now_plot>琴紧握信物3号凝视天际，狂风吹拂大教堂的尖顶，骑士们屏息等待下一步指示，空气里弥漫着雷暴前的压迫感。</now_plot>\n```html\n<style>.hud{color:gold;\n<div class="hud">状态'],
+      swipe_id: 0,
+    },
+  ];
+  let llmCallsB = 0;
+  let capturedPrompt = '';
+  const ledgerB = createEmptyChatLedger();
+  const resB = await runAutoReviewPipeline({
+    settings: settingsOn,
+    chatId: 'chat-markup-onepass',
+    getChat: () => chatB,
+    ledger: ledgerB,
+    ctx: {
+      generateRaw: async ({ prompt }) => {
+        llmCallsB += 1;
+        capturedPrompt = prompt;
+        return `<cg_verdict>issues</cg_verdict>
+<cg_summary>补全了残缺的 HTML 卡片样式标签与缺失的 summary 块。</cg_summary>
+<cg_issues>
+[{"type":"markup","quote":"<style>.hud{color:gold;","detail":"style与div及代码块未闭合且缺少summary"}]
+</cg_issues>
+<cg_revised_chapter>
+<scene_time>2026-09-17T16:10|星期四|昼|阴</scene_time>
+<now_plot>琴紧握信物3号凝视天际，狂风吹拂大教堂的尖顶，骑士们屏息等待下一步指示，空气里弥漫着雷暴前的压迫感。</now_plot>
+\`\`\`html
+<style>.hud{color:gold;}</style>
+<div class="hud">状态正常</div>
+\`\`\`
+<summary>琴手持信物3号在教堂前警戒待命。</summary>
+</cg_revised_chapter>`;
+      },
+    },
+    applyRevisedText: async (p) => {
+      chatB[p.floorIndex].mes = p.revisedText;
+      chatB[p.floorIndex].swipes[p.swipeId] = p.revisedText;
+    },
+  });
+
+  assert.equal(resB.status, 'revised');
+  assert.equal(llmCallsB, 1, 'Piggybacking complex markup repair into one_pass_revise must stay strictly 1 generateRaw call (2 calls total!)');
+  assert.ok(capturedPrompt.includes('静态扫描已检出的排版残缺'), 'Unresolved markup defects must be passed into the 2nd LLM call');
+  assert.ok(chatB[4].mes.includes('</style>') && chatB[4].mes.includes('</div>') && chatB[4].mes.includes('<summary>'));
+  assert.ok(ledgerB.lastAutoRevision.markupFixes.length >= 1);
 });

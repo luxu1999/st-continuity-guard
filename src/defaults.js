@@ -201,6 +201,16 @@ export function createDefaultSettings() {
       /** Skip trivial/stub replies shorter than this many visible narrative characters. */
       minCharsToAudit: 60,
     },
+    /** Frontend markup & preset tag integrity guard (Layer 1 local 0-cost repair + Layer 2 piggyback into 2nd call). */
+    markupGuard: {
+      enabled: true,
+      /** Deterministically repair missing closing tags, `<scene_time>` T, `<now_plot>` wrapper, and unclosed fences locally (0 LLM calls). */
+      localAutoRepair: true,
+      /** Piggyback unresolved complex HTML/tag defects into the existing auto-review LLM pass (0 EXTRA calls!). */
+      escalateToAiReview: true,
+      /** When AI autoReview is OFF, optionally trigger 1 AI repair call ONLY if complex broken frontend code cannot be repaired locally. */
+      aiRepairWhenAutoReviewOff: false,
+    },
     excludedChatIds: [],
     chatLedgers: {},
   };
@@ -295,6 +305,12 @@ export function normalizeSettings(raw) {
         10,
         Math.min(500, Number(raw.autoReview?.minCharsToAudit) || def.autoReview.minCharsToAudit),
       ),
+    },
+    markupGuard: {
+      enabled: raw.markupGuard?.enabled !== false,
+      localAutoRepair: raw.markupGuard?.localAutoRepair !== false,
+      escalateToAiReview: raw.markupGuard?.escalateToAiReview !== false,
+      aiRepairWhenAutoReviewOff: Boolean(raw.markupGuard?.aiRepairWhenAutoReviewOff),
     },
     excludedChatIds: Array.isArray(raw.excludedChatIds)
       ? Array.from(new Set(raw.excludedChatIds.map(String).filter(Boolean)))

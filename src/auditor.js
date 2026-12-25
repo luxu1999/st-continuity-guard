@@ -8,6 +8,11 @@
 import { FACT_CATEGORIES, estimateTokens } from './defaults.js';
 import { buildActiveBranchState, saveDistilledFactsToLedger } from './activeBranch.js';
 import { stripNonNarrativeMarkup, extractSummaryBlock, extractSceneTime } from './localExtractor.js';
+import {
+  inferExpectedMarkupProfile,
+  inspectAndRepairMarkup,
+  buildMarkupPromptNote,
+} from './markupGuard.js';
 
 const VALID_CATS = new Set(FACT_CATEGORIES.map((c) => c.id));
 
@@ -312,6 +317,8 @@ export async function reviseReplyWithFindings({
   ctx,
   auditReport,
   maxHistoryFloors = 16,
+  overrideTargetText = null,
+  markupCheck = null,
 }) {
   if (typeof ctx?.generateRaw !== 'function') {
     throw new Error('当前宿主未提供 generateRaw 接口，无法执行自动修订。');
@@ -321,6 +328,8 @@ export async function reviseReplyWithFindings({
   if (!targetFloor) {
     throw new Error(`未找到待修订的第 #${auditReport.targetFloorIndex} 楼。`);
   }
+  const workingTargetText =
+    typeof overrideTargetText === 'string' ? overrideTargetText : targetFloor.text;
 
   const priorFloors = branchState.visibleFloors.filter((f) => f.index < targetFloor.index);
   const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 580);
@@ -336,31 +345,35 @@ export async function reviseReplyWithFindings({
   for (const c of auditReport.contradictions || []) {
     issueLines.push(`- 【前后矛盾】原文「${c.quote || ''}」→ 冲突：${c.conflictsWith || ''}`);
   }
+  for (const m of auditReport.markupIssues || []) {
+    issueLines.push(`- 【前端代码/排版标签残缺】${m.quote ? `片段「${m.quote}」→ ` : ''}${m.detail || ''}`);
+  }
   if (auditReport.suggestedFix) {
     issueLines.push(`- 【纠偏方向】${auditReport.suggestedFix}`);
   }
+  const markupNote = buildMarkupPromptNote(markupCheck);
 
-  const systemPrompt = `你是专业的小说定稿审校编辑。你的任务是对「待修订的本章初稿」做**定点精准修订**，彻底消除审校指出的“无中生有”与“前后矛盾”，然后直接交付最终成品章节。
+  const systemPrompt = `你是专业的小说定稿审校编辑。你的任务是对「待修订的本章初稿」做**定点精准修订**，彻底消除审校指出的“无中生有”、“前后矛盾”与“前端代码/排版标签残缺”，然后直接交付最终成品章节。
 严格遵守以下铁律：
 1. **只改有问题的部分**：保留原稿优秀的文笔、叙事节奏、人物口吻、对话风格以及所有正常的剧情推进，不要大幅缩水或改写成提纲。
-2. **完整保留所有结构标签**：如果原稿包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\` 或 \`——状态追踪——\`，必须在定稿中完整保留相同标签格式，并同步修正 \`<summary>\` 与状态追踪里受影响的条目。
+2. **完整保留并修复所有前端排版标签与代码**：若原稿或本聊天前文包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\`、\`——状态追踪——\` 或内嵌 HTML/CSS/\`\`\`html\`\`\` 卡片，必须在定稿中保证全部标签成对闭合、语法完整，并同步修正 \`<summary>\` 与状态追踪里受影响的条目。
 3. **绝不再造新幻觉**：修改时严格依据「前文正史记录」与「已锁定事实」，不可为了圆场而再编造新的未出现设定。
 4. **纯净直出**：直接输出修订后的完整章节正文，严禁输出任何“好的，我已修改如下”“修改说明”等元话语，也不要用 \`\`\` 代码块包裹整章。`;
 
-  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1]?.index ?? 0} 楼，仅当前选定版本）】
+  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}${markupNote ? `${markupNote}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1]?.index ?? 0} 楼，仅当前选定版本）】
 ${priorTranscript}
 
 【本章初稿查出的问题清单（必须全部修正）】
 ${issueLines.join('\n')}
 
 【待修订的本章初稿（第 #${targetFloor.index} 楼）】
-${targetFloor.text}
+${workingTargetText}
 
 请直接输出修正后的完整章节定稿：`;
 
   const maxTokens = Math.min(
     8192,
-    Math.max(2400, Math.ceil(estimateTokens(targetFloor.text) * 1.45) + 600),
+    Math.max(2400, Math.ceil(estimateTokens(workingTargetText) * 1.45) + 600),
   );
   const rawRevised = await ctx.generateRaw({
     systemPrompt,
@@ -368,14 +381,68 @@ ${targetFloor.text}
     maxTokens,
   });
 
-  const validated = validateRevisedChapter(targetFloor.text, rawRevised);
+  const validated = validateRevisedChapter(workingTargetText, rawRevised);
   if (!validated.ok) {
     throw new Error(validated.reason);
   }
+  const postHeal = inspectAndRepairMarkup(validated.text, markupCheck?.profile, {
+    localAutoRepair: true,
+  });
 
   return {
     originalText: targetFloor.text,
-    revisedText: validated.text,
+    revisedText: postHeal.repairedText,
+    floorIndex: targetFloor.index,
+    swipeId: targetFloor.swipeId,
+    swipeCount: targetFloor.swipeCount,
+    originalHash: targetFloor.hash,
+  };
+}
+
+/**
+ * Targeted AI repair strictly for complex broken frontend markup / HTML blocks
+ * (used when AI continuity review is disabled or triggered manually via `/cg-markup`).
+ */
+export async function repairMarkupOnlyWithAi({ chat, ctx, markupCheck }) {
+  if (typeof ctx?.generateRaw !== 'function') {
+    throw new Error('当前宿主未提供 generateRaw 接口，无法调用 AI 修复残缺前端代码。');
+  }
+  const branchState = buildActiveBranchState(chat, { excludeTailAssistant: false });
+  const visible = branchState.visibleFloors;
+  const lastAssistantIdx = [...visible].reverse().findIndex((f) => f.role === 'assistant');
+  if (lastAssistantIdx < 0) {
+    throw new Error('当前聊天中没有可供修复的 AI 回复楼层。');
+  }
+  const targetFloor = visible[visible.length - 1 - lastAssistantIdx];
+  const workingText = markupCheck?.repairedText || targetFloor.text;
+  const markupNote = buildMarkupPromptNote(markupCheck);
+
+  const systemPrompt = `你是专业的小说前端排版与标签修复助手。你的唯一任务是修复「待修复章节」中残缺或不规范的前端代码/预设排版标签（如 \`<scene_time>\`、\`<now_plot>\`、\`<summary>\`、\`<action>\` 或内嵌 HTML/CSS/\`\`\`html\`\`\` 卡片），使其能够完美渲染。
+严格遵守以下铁律：
+1. **严禁篡改剧情内容与人物对白**：尽量一字不改地保留原稿小说正文与文笔，只补齐缺失/写残的排版标签或未闭合的 HTML/CSS 结构。
+2. **纯净直出**：直接输出修复后的完整章节，不要输出任何解释性前后缀，不要用多余的 \`\`\` 包裹整章。`;
+
+  const prompt = `${markupNote ? `${markupNote}\n\n` : ''}【待修复章节（第 #${targetFloor.index} 楼）】
+${workingText}
+
+请直接输出排版标签与前端代码完整无误的章节定稿：`;
+
+  const maxTokens = Math.min(
+    8192,
+    Math.max(2400, Math.ceil(estimateTokens(workingText) * 1.45) + 700),
+  );
+  const rawRepaired = await ctx.generateRaw({ systemPrompt, prompt, maxTokens });
+  const validated = validateRevisedChapter(workingText, rawRepaired);
+  if (!validated.ok) {
+    throw new Error(validated.reason);
+  }
+  const postHeal = inspectAndRepairMarkup(validated.text, markupCheck?.profile, {
+    localAutoRepair: true,
+  });
+
+  return {
+    originalText: targetFloor.text,
+    revisedText: postHeal.repairedText,
     floorIndex: targetFloor.index,
     swipeId: targetFloor.swipeId,
     swipeCount: targetFloor.swipeCount,
@@ -396,6 +463,7 @@ export function parseOnePassAuditResponse(raw) {
       summary: '审校模型返回为空，默认保留原稿。',
       hallucinations: [],
       contradictions: [],
+      markupIssues: [],
       revisedRaw: '',
     };
   }
@@ -412,6 +480,7 @@ export function parseOnePassAuditResponse(raw) {
   if (verdictMatch || revisedMatch || summaryMatch) {
     const hallucinations = [];
     const contradictions = [];
+    const markupIssues = [];
     if (issuesMatch && issuesMatch[1].trim()) {
       const parsedIssues = parseJsonFromLlmOutput(issuesMatch[1]);
       const arr = Array.isArray(parsedIssues)
@@ -425,20 +494,24 @@ export function parseOnePassAuditResponse(raw) {
         const quote = String(item.quote || '').trim();
         const detail = String(item.detail || item.reason || item.conflictsWith || '').trim();
         if (!quote && !detail) continue;
-        if (type.includes('contradict') || item.conflictsWith) {
+        if (type.includes('markup') || type.includes('html') || type.includes('code') || type.includes('format')) {
+          markupIssues.push({ quote, detail: detail || '前端代码或排版标签不完整' });
+        } else if (type.includes('contradict') || item.conflictsWith) {
           contradictions.push({ quote, conflictsWith: detail || '与前文正史冲突' });
         } else {
           hallucinations.push({ quote, reason: detail || '前文与设定未提及' });
         }
       }
       // Graceful bullet-line fallback if the model listed issues as plain text inside <cg_issues>
-      if (hallucinations.length === 0 && contradictions.length === 0) {
+      if (hallucinations.length === 0 && contradictions.length === 0 && markupIssues.length === 0) {
         const lines = issuesMatch[1]
           .split(/\r?\n/)
           .map((l) => l.replace(/^[\s\-*•\d.、]+/, '').trim())
           .filter((l) => l.length >= 4 && !/^[\[\]{}]+$/.test(l));
         for (const line of lines.slice(0, 8)) {
-          if (/矛盾|冲突|违背/.test(line)) {
+          if (/标签|排版|html|代码|闭合|style|now_plot|scene_time/i.test(line)) {
+            markupIssues.push({ quote: '', detail: line });
+          } else if (/矛盾|冲突|违背/.test(line)) {
             contradictions.push({ quote: '', conflictsWith: line });
           } else {
             hallucinations.push({ quote: '', reason: line });
@@ -453,6 +526,7 @@ export function parseOnePassAuditResponse(raw) {
       verdictRaw === 'issues' ||
       hallucinations.length > 0 ||
       contradictions.length > 0 ||
+      markupIssues.length > 0 ||
       (verdictRaw !== 'clean' && revisedRaw.length > 0);
 
     return {
@@ -460,10 +534,11 @@ export function parseOnePassAuditResponse(raw) {
       summary: summaryMatch?.[1]?.trim()
         ? summaryMatch[1].trim()
         : hasIssues
-          ? `共发现 ${hallucinations.length} 处疑似无中生有、${contradictions.length} 处前后矛盾并已生成定稿。`
-          : '未发现明显无中生有或与前文矛盾之处，连续性良好。',
+          ? `共发现 ${hallucinations.length} 处疑似无中生有、${contradictions.length} 处前后矛盾、${markupIssues.length} 处前端代码/标签残缺并已生成定稿。`
+          : '未发现明显无中生有、前后矛盾或前端代码残缺，连续性与排版良好。',
       hallucinations,
       contradictions,
+      markupIssues,
       revisedRaw,
     };
   }
@@ -477,6 +552,9 @@ export function parseOnePassAuditResponse(raw) {
     const contradictions = Array.isArray(jsonParsed.contradictions)
       ? jsonParsed.contradictions.filter((x) => x && (x.quote || x.conflictsWith))
       : [];
+    const markupIssues = Array.isArray(jsonParsed.markupIssues)
+      ? jsonParsed.markupIssues.filter((x) => x && (x.quote || x.detail))
+      : [];
     const revisedRaw =
       typeof jsonParsed.revisedChapter === 'string'
         ? jsonParsed.revisedChapter.trim()
@@ -486,17 +564,19 @@ export function parseOnePassAuditResponse(raw) {
     const hasIssues =
       String(jsonParsed.verdict || '').toLowerCase() === 'issues' ||
       hallucinations.length > 0 ||
-      contradictions.length > 0;
+      contradictions.length > 0 ||
+      markupIssues.length > 0;
     return {
       verdict: hasIssues ? 'issues' : 'clean',
       summary:
         typeof jsonParsed.summary === 'string' && jsonParsed.summary.trim()
           ? jsonParsed.summary.trim()
           : hasIssues
-            ? '检测到疑似幻觉或矛盾。'
-            : '连续性良好。',
+            ? '检测到疑似幻觉、矛盾或前端代码残缺。'
+            : '连续性与排版良好。',
       hallucinations,
       contradictions,
+      markupIssues,
       revisedRaw,
     };
   }
@@ -506,6 +586,7 @@ export function parseOnePassAuditResponse(raw) {
     summary: '未解析到明确的幻觉/矛盾标记，已保持原稿不变。',
     hallucinations: [],
     contradictions: [],
+    markupIssues: [],
     revisedRaw: '',
   };
 }
@@ -518,7 +599,14 @@ export function parseOnePassAuditResponse(raw) {
  * - Clean chapter: model outputs ~40 tokens (`<cg_verdict>clean</cg_verdict>` + `<cg_summary>`) and stops immediately!
  * - Issues found: model lists issues in `<cg_issues>` and immediately outputs the polished chapter in `<cg_revised_chapter>`.
  */
-export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloors = 16 }) {
+export async function auditAndReviseOnePass({
+  chat,
+  ledger,
+  ctx,
+  maxHistoryFloors = 16,
+  overrideTargetText = null,
+  markupCheck = null,
+}) {
   if (typeof ctx?.generateRaw !== 'function') {
     throw new Error('当前宿主未提供 generateRaw 接口，无法执行审修合一复检。');
   }
@@ -531,6 +619,8 @@ export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloor
   const targetPos = visible.length - 1 - lastAssistantIdx;
   const targetFloor = visible[targetPos];
   const priorFloors = visible.slice(0, targetPos);
+  const workingTargetText =
+    typeof overrideTargetText === 'string' ? overrideTargetText : targetFloor.text;
 
   if (priorFloors.length === 0) {
     const cleanReport = {
@@ -542,6 +632,7 @@ export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloor
       summary: '该楼层为开场白（尚无更早楼层可供比对）。',
       hallucinations: [],
       contradictions: [],
+      markupIssues: [],
       suggestedFix: '',
     };
     return { auditReport: cleanReport, revision: null, revisionError: '' };
@@ -552,23 +643,29 @@ export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloor
     .filter((f) => f.enabled !== false)
     .map((f) => `- ${f.text}`)
     .join('\n');
+  const markupNote = buildMarkupPromptNote(markupCheck);
+  const checkMarkupEnabled = Boolean(markupCheck);
 
-  const systemPrompt = `你是专业的小说连续性总审校兼定稿编辑。你需要在**一次输出内**同时完成“反幻觉审查”与“必要时的原地定点修订”。
+  const systemPrompt = `你是专业的小说连续性总审校兼定稿编辑。你需要在**一次输出内**同时完成“反幻觉审查”${checkMarkupEnabled ? '、“前端排版标签/代码完整性审查”' : ''}与“必要时的原地定点修订”。
 
 【审查标准（仅揪出真正的问题，绝不吹毛求疵）】
 1. **无中生有（hallucination）**：把前文从未提及的新事件、假回忆、凭空出现的道具/信物/约定/伤势/人物关系伪装成“早已发生的事实”。（正常的当下动作推进、合理的氛围与细节描写不算无中生有。）
-2. **前后矛盾（contradiction）**：时间/地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。
+2. **前后矛盾（contradiction）**：时间/地点错乱、不在场人物突然现身插话、违背前文已确立的人物状态/约定/物品归属、无理由重置情绪或立场。${
+    checkMarkupEnabled
+      ? '\n3. **前端代码与排版标签残缺（markup）**：若下方静态扫描已检出缺失/残缺的预设标签（如 `<scene_time>`、`<now_plot>`、`<summary>`、`<action>`）或未闭合/截断的 HTML/CSS/```html``` 代码块，必须判定为 `issues` 并在 `<cg_revised_chapter>` 中完整修复！'
+      : ''
+  }
 
 【输出格式铁律（严格遵守标签）】
-- **情况 A：本章无明显无中生有或前后矛盾** —— 立刻输出以下两行后直接结束，不要复述正文，节省时间与额度：
+- **情况 A：本章无明显无中生有、前后矛盾${checkMarkupEnabled ? '且前端代码/排版标签完整无缺' : ''}** —— 立刻输出以下两行后直接结束，不要复述正文，节省时间与额度：
 <cg_verdict>clean</cg_verdict>
-<cg_summary>一句话总结连续性良好</cg_summary>
+<cg_summary>一句话总结连续性与排版良好</cg_summary>
 
-- **情况 B：确实存在无中生有或前后矛盾** —— 按以下 4 个标签顺序一次性输出问题清单与修正后的完整定稿：
+- **情况 B：确实存在无中生有、前后矛盾${checkMarkupEnabled ? '或前端代码/标签残缺' : ''}** —— 按以下 4 个标签顺序一次性输出问题清单与修正后的完整定稿：
 <cg_verdict>issues</cg_verdict>
 <cg_summary>一句话总结修正了什么问题</cg_summary>
 <cg_issues>
-[{"type":"hallucination","quote":"疑似无中生有原文片段","detail":"为何无中生有"},{"type":"contradiction","quote":"矛盾原文片段","detail":"与第#X楼哪条事实冲突"}]
+[{"type":"hallucination","quote":"疑似无中生有原文片段","detail":"为何无中生有"},{"type":"contradiction","quote":"矛盾原文片段","detail":"与第#X楼哪条事实冲突"}${checkMarkupEnabled ? ',{"type":"markup","quote":"残缺标签或HTML片段","detail":"缺失了什么闭合标签或结构"}' : ''}]
 </cg_issues>
 <cg_revised_chapter>
 在此直接输出修正后的完整章节定稿
@@ -576,20 +673,20 @@ export async function auditAndReviseOnePass({ chat, ledger, ctx, maxHistoryFloor
 
 【定稿修订铁律（仅情况 B 适用）】
 1. **只改有问题之处**：保留原稿优秀的文笔、节奏、人物口吻与全部正常推进，不可大幅缩水或改写成提纲。
-2. **完整保留全部渲染标签**：若原稿包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\` 或 \`——状态追踪——\`，必须在 \`<cg_revised_chapter>\` 内原样保留相同标签格式，并同步修正 \`<summary>\` 与状态追踪。
+2. **完整保留并修复全部渲染标签与前端代码**：若原稿或前文骨架包含 \`<scene_time>...</scene_time>\`、\`<now_plot>...</now_plot>\`、\`<summary>...</summary>\`、\`<action>...</action>\`、\`——状态追踪——\` 或内嵌 HTML/CSS/\`\`\`html\`\`\` 前端卡片，必须在 \`<cg_revised_chapter>\` 内保证全部标签成对闭合、语法完整，并同步修正 \`<summary>\` 与状态追踪。
 3. **纯净直出**：\`<cg_revised_chapter>\` 内严禁出现“好的我已修改”等元话语，不要用 \`\`\` 包裹整章。`;
 
-  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
+  const prompt = `${pinnedText ? `【玩家锁定的既定事实（绝对不可违背）】\n${pinnedText}\n\n` : ''}${markupNote ? `${markupNote}\n\n` : ''}【前文正史记录（截至第 #${priorFloors[priorFloors.length - 1].index} 楼，仅当前选定版本）】
 ${priorTranscript}
 
 【待审校的本章全文（第 #${targetFloor.index} 楼 · Swipe ${targetFloor.swipeId + 1}/${targetFloor.swipeCount}）】
-${targetFloor.text}
+${workingTargetText}
 
 请严格按 <cg_verdict> 格式输出审校结果（无问题仅输出 clean + summary 两行即可；有问题则附上 issues 与完整定稿）：`;
 
   const maxTokens = Math.min(
     8192,
-    Math.max(2600, Math.ceil(estimateTokens(targetFloor.text) * 1.55) + 800),
+    Math.max(2600, Math.ceil(estimateTokens(workingTargetText) * 1.55) + 800),
   );
   const rawResp = await ctx.generateRaw({
     systemPrompt,
@@ -607,10 +704,8 @@ ${targetFloor.text}
     summary: parsed.summary,
     hallucinations: parsed.hallucinations,
     contradictions: parsed.contradictions,
-    suggestedFix:
-      parsed.verdict === 'issues'
-        ? parsed.summary
-        : '',
+    markupIssues: parsed.markupIssues || [],
+    suggestedFix: parsed.verdict === 'issues' ? parsed.summary : '',
   };
 
   if (ledger) {
@@ -629,7 +724,7 @@ ${targetFloor.text}
     };
   }
 
-  const validated = validateRevisedChapter(targetFloor.text, parsed.revisedRaw);
+  const validated = validateRevisedChapter(workingTargetText, parsed.revisedRaw);
   if (!validated.ok) {
     return {
       auditReport,
@@ -638,8 +733,13 @@ ${targetFloor.text}
     };
   }
 
-  // If the model produced text identical to the original, treat cleanly without unnecessary write
-  if (validated.text.trim() === targetFloor.text.trim()) {
+  // Final zero-cost local safety sweep on the revised chapter so no trailing closing tag is ever left behind
+  const postHeal = inspectAndRepairMarkup(validated.text, markupCheck?.profile, {
+    localAutoRepair: true,
+  });
+
+  // If the model produced text identical to the working text, treat cleanly without unnecessary write
+  if (postHeal.repairedText.trim() === workingTargetText.trim()) {
     auditReport.verdict = 'clean';
     return { auditReport, revision: null, revisionError: '' };
   }
@@ -648,7 +748,7 @@ ${targetFloor.text}
     auditReport,
     revision: {
       originalText: targetFloor.text,
-      revisedText: validated.text,
+      revisedText: postHeal.repairedText,
       floorIndex: targetFloor.index,
       swipeId: targetFloor.swipeId,
       swipeCount: targetFloor.swipeCount,
@@ -681,11 +781,12 @@ export async function runAutoReviewPipeline({
   isCancelled,
 }) {
   const cfg = settings?.autoReview;
-  if (!cfg?.enabled) {
+  const markupCfg = settings?.markupGuard;
+  const autoReviewOn = Boolean(cfg?.enabled);
+  const markupGuardOn = Boolean(markupCfg?.enabled);
+
+  if (!autoReviewOn && !markupGuardOn) {
     return { status: 'disabled' };
-  }
-  if (typeof ctx?.generateRaw !== 'function') {
-    return { status: 'no_generate_raw' };
   }
 
   const initialChat = getChat();
@@ -698,32 +799,166 @@ export async function runAutoReviewPipeline({
   if (!tail || tail.role !== 'assistant') {
     return { status: 'skipped_not_assistant' };
   }
-  const plainLen = stripNonNarrativeMarkup(tail.text).length;
+
+  const originalFirstDraft = tail.text;
+  const priorFloors = visible.slice(0, visible.length - 1);
+
+  // Layer 1 (0ms, 0 LLM calls): deterministic local frontend markup / preset tag scan & auto-repair
+  const localMarkup = markupGuardOn
+    ? inspectAndRepairMarkup(tail.text, inferExpectedMarkupProfile(priorFloors), {
+        localAutoRepair: markupCfg.localAutoRepair !== false,
+      })
+    : null;
+  const workingAfterLocal = localMarkup ? localMarkup.repairedText : tail.text;
+
+  // Helper to commit safely only if floor/swipe/hash still matches originalFirstDraft
+  const commitSafe = async (nextText, meta) => {
+    const latestChat = getChat();
+    const latestBranch = buildActiveBranchState(latestChat, { excludeTailAssistant: false });
+    const latestTail = latestBranch.floorMap.get(tail.index);
+    if (!latestTail || latestTail.swipeId !== tail.swipeId || latestTail.hash !== tail.hash) {
+      return false;
+    }
+    await applyRevisedText({
+      chatId,
+      floorIndex: tail.index,
+      swipeId: tail.swipeId,
+      revisedText: nextText,
+    });
+    if (ledger && meta) {
+      ledger.lastAutoRevision = meta;
+    }
+    return true;
+  };
+
+  // Path A: AI Continuity Auto-Review is OFF, only Frontend Markup Guard is ON!
+  if (!autoReviewOn) {
+    if (
+      localMarkup &&
+      localMarkup.unresolvedIssues.length > 0 &&
+      markupCfg.aiRepairWhenAutoReviewOff &&
+      typeof ctx?.generateRaw === 'function'
+    ) {
+      onStageChange?.({
+        stage: 'revising',
+        pass: 1,
+        maxPasses: 1,
+        floorIndex: tail.index,
+        message: `检测到 ${localMarkup.unresolvedIssues.length} 处复杂前端代码残缺，正在补全…`,
+      });
+      const aiFixed = await repairMarkupOnlyWithAi({ chat: initialChat, ctx, markupCheck: localMarkup });
+      if (isCancelled?.()) return { status: 'cancelled', localMarkup };
+      const allMarkupFixes = [
+        ...localMarkup.localFixes,
+        ...localMarkup.unresolvedIssues.map((u) => `AI 补全：${u.summary}`),
+      ];
+      const meta = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: tail.index,
+        swipeId: tail.swipeId,
+        swipeCount: tail.swipeCount,
+        originalText: originalFirstDraft,
+        revisedText: aiFixed.revisedText,
+        hallucinations: [],
+        contradictions: [],
+        markupFixes: allMarkupFixes,
+        summary: `已自动补全 ${allMarkupFixes.length} 处前端代码/排版标签残缺。`,
+      };
+      const committed = await commitSafe(aiFixed.revisedText, meta);
+      if (!committed) return { status: 'aborted_floor_changed', localMarkup };
+      return { status: 'markup_fixed_ai', revisions: 1, localMarkup, lastRevisionMeta: meta };
+    }
+
+    if (localMarkup?.locallyFixed) {
+      const meta = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: tail.index,
+        swipeId: tail.swipeId,
+        swipeCount: tail.swipeCount,
+        originalText: originalFirstDraft,
+        revisedText: localMarkup.repairedText,
+        hallucinations: [],
+        contradictions: [],
+        markupFixes: [...localMarkup.localFixes],
+        summary: `本地 0 费用自动补全了 ${localMarkup.localFixes.length} 处前端代码/排版标签残缺。`,
+      };
+      const committed = await commitSafe(localMarkup.repairedText, meta);
+      if (!committed) return { status: 'aborted_floor_changed', localMarkup };
+      return { status: 'markup_fixed_locally', revisions: 1, localMarkup, lastRevisionMeta: meta };
+    }
+
+    if (localMarkup && localMarkup.unresolvedIssues.length > 0) {
+      return { status: 'markup_issues_reported', revisions: 0, localMarkup };
+    }
+    return { status: 'clean', revisions: 0, localMarkup };
+  }
+
+  // Path B: AI Continuity Auto-Review is ON
+  if (typeof ctx?.generateRaw !== 'function') {
+    if (localMarkup?.locallyFixed) {
+      const meta = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: tail.index,
+        swipeId: tail.swipeId,
+        swipeCount: tail.swipeCount,
+        originalText: originalFirstDraft,
+        revisedText: localMarkup.repairedText,
+        hallucinations: [],
+        contradictions: [],
+        markupFixes: [...localMarkup.localFixes],
+        summary: `本地 0 费用自动补全了 ${localMarkup.localFixes.length} 处前端代码/排版标签残缺。`,
+      };
+      await commitSafe(localMarkup.repairedText, meta);
+      return { status: 'markup_fixed_locally', revisions: 1, localMarkup, lastRevisionMeta: meta };
+    }
+    return { status: 'no_generate_raw', localMarkup };
+  }
+
+  const plainLen = stripNonNarrativeMarkup(workingAfterLocal).length;
   if (plainLen < (cfg.minCharsToAudit || 60)) {
-    return { status: 'skipped_too_short' };
+    if (localMarkup?.locallyFixed) {
+      const meta = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: tail.index,
+        swipeId: tail.swipeId,
+        swipeCount: tail.swipeCount,
+        originalText: originalFirstDraft,
+        revisedText: localMarkup.repairedText,
+        hallucinations: [],
+        contradictions: [],
+        markupFixes: [...localMarkup.localFixes],
+        summary: `本地 0 费用自动补全了 ${localMarkup.localFixes.length} 处前端代码/排版标签残缺。`,
+      };
+      await commitSafe(localMarkup.repairedText, meta);
+      return { status: 'markup_fixed_locally', revisions: 1, localMarkup, lastRevisionMeta: meta };
+    }
+    return { status: 'skipped_too_short', localMarkup };
   }
 
   const maxPasses = Math.max(1, Math.min(2, Number(cfg.maxPasses) || 1));
-  const originalFirstDraft = tail.text;
+  const passMarkupToAi = Boolean(markupGuardOn && markupCfg.escalateToAiReview !== false);
   let totalRevisions = 0;
   let lastAudit = null;
   let lastRevisionMeta = null;
 
   for (let pass = 1; pass <= maxPasses; pass += 1) {
-    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit, localMarkup };
 
     const isOnePass = cfg.mode === 'one_pass_revise';
+    const hasUnresolvedMarkup = Boolean(passMarkupToAi && localMarkup?.unresolvedIssues?.length > 0);
     onStageChange?.({
       stage: 'auditing',
       pass,
       maxPasses,
       floorIndex: tail.index,
       message: isOnePass
-        ? pass === 1
-          ? '正在自动审校本章（无问题秒放行，有问题同一次直接出定稿）…'
-          : `正在进行第 ${pass} 轮审修合一复核…`
+        ? hasUnresolvedMarkup
+          ? `检测到 ${localMarkup.unresolvedIssues.length} 处前端代码残缺，正在与剧情审校一并修订定稿…`
+          : pass === 1
+            ? '正在自动审校本章剧情与前端代码（无问题秒放行，有问题同一次出定稿）…'
+            : `正在进行第 ${pass} 轮审修合一复核…`
         : pass === 1
-          ? '正在自动复检本章连续性与幻觉…'
+          ? '正在自动复检本章连续性与前端排版…'
           : `正在进行第 ${pass} 轮定稿复核…`,
     });
 
@@ -731,45 +966,85 @@ export async function runAutoReviewPipeline({
     const curBranch = buildActiveBranchState(curChat, { excludeTailAssistant: false });
     const curTail = curBranch.floorMap.get(tail.index);
     if (!curTail || curTail.swipeId !== tail.swipeId) {
-      return { status: 'aborted_floor_changed', lastAudit };
+      return { status: 'aborted_floor_changed', lastAudit, localMarkup };
     }
 
-    // Fast & Cost-Saving Single-Pass Mode (at most 2 total LLM calls per turn!)
+    const passWorkingText = pass === 1 ? workingAfterLocal : curTail.text;
+    const passMarkupCheck = pass === 1 && passMarkupToAi ? localMarkup : null;
+
+    // Fast & Cost-Saving Single-Pass Mode (at most 2 total LLM calls per turn — EVEN WITH MARKUP GUARD!)
     if (isOnePass) {
-      const onePass = await auditAndReviseOnePass({ chat: curChat, ledger, ctx });
+      const onePass = await auditAndReviseOnePass({
+        chat: curChat,
+        ledger,
+        ctx,
+        overrideTargetText: passWorkingText,
+        markupCheck: passMarkupCheck,
+      });
       lastAudit = onePass.auditReport;
-      if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+      if (isCancelled?.()) return { status: 'cancelled', lastAudit, localMarkup };
 
       if (lastAudit.verdict === 'clean') {
+        // Continuity is clean — if Layer 1 locally fixed broken tags, commit that deterministic fix now!
+        if (pass === 1 && localMarkup?.locallyFixed && totalRevisions === 0) {
+          const meta = {
+            revisedAt: new Date().toISOString(),
+            floorIndex: tail.index,
+            swipeId: tail.swipeId,
+            swipeCount: tail.swipeCount,
+            originalText: originalFirstDraft,
+            revisedText: localMarkup.repairedText,
+            hallucinations: [],
+            contradictions: [],
+            markupFixes: [...localMarkup.localFixes],
+            summary: `剧情连贯无幻觉；已本地自动补齐 ${localMarkup.localFixes.length} 处前端标签/代码残缺。`,
+          };
+          const committed = await commitSafe(localMarkup.repairedText, meta);
+          if (!committed) return { status: 'aborted_floor_changed', lastAudit, localMarkup };
+          return {
+            status: 'markup_fixed_locally',
+            passes: pass,
+            revisions: 1,
+            mode: 'one_pass_revise',
+            localMarkup,
+            lastAudit,
+            lastRevisionMeta: meta,
+          };
+        }
         return {
           status: totalRevisions > 0 ? 'revised_clean' : 'clean',
           passes: pass,
           revisions: totalRevisions,
           mode: 'one_pass_revise',
+          localMarkup,
           lastAudit,
           lastRevisionMeta,
         };
       }
 
       if (!onePass.revision) {
+        // Even if AI revision text was omitted, preserve any deterministic Layer 1 tag fixes safely
+        if (pass === 1 && localMarkup?.locallyFixed) {
+          await commitSafe(localMarkup.repairedText, null);
+        }
         return {
           status: 'issues_reported_revision_skipped',
           passes: pass,
           revisions: totalRevisions,
           mode: 'one_pass_revise',
           reason: onePass.revisionError,
+          localMarkup,
           lastAudit,
           lastRevisionMeta,
         };
       }
 
       const rev = onePass.revision;
-      // Final safety check before mutating chat: ensure user didn't edit or swipe away during call!
       const latestChat = getChat();
       const latestBranch = buildActiveBranchState(latestChat, { excludeTailAssistant: false });
       const latestTail = latestBranch.floorMap.get(tail.index);
       if (!latestTail || latestTail.swipeId !== rev.swipeId || latestTail.hash !== rev.originalHash) {
-        return { status: 'aborted_floor_changed', lastAudit };
+        return { status: 'aborted_floor_changed', lastAudit, localMarkup };
       }
 
       await applyRevisedText({
@@ -779,6 +1054,10 @@ export async function runAutoReviewPipeline({
         revisedText: rev.revisedText,
       });
 
+      const markupFixes = [
+        ...(pass === 1 && localMarkup ? localMarkup.localFixes : []),
+        ...(lastAudit.markupIssues || []).map((m) => m.detail || m.quote).filter(Boolean),
+      ];
       totalRevisions += 1;
       lastRevisionMeta = {
         revisedAt: new Date().toISOString(),
@@ -789,6 +1068,7 @@ export async function runAutoReviewPipeline({
         revisedText: rev.revisedText,
         hallucinations: lastAudit.hallucinations || [],
         contradictions: lastAudit.contradictions || [],
+        markupFixes,
         summary: lastAudit.summary,
       };
       if (ledger) {
@@ -801,6 +1081,7 @@ export async function runAutoReviewPipeline({
           passes: pass,
           revisions: totalRevisions,
           mode: 'one_pass_revise',
+          localMarkup,
           lastAudit,
           lastRevisionMeta,
         };
@@ -809,23 +1090,64 @@ export async function runAutoReviewPipeline({
     }
 
     lastAudit = await auditLatestReply({ chat: curChat, ledger, ctx });
-    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit, localMarkup };
+
+    // Merge unresolved frontend markup defects into two-step audit report when escalation is active
+    if (pass === 1 && passMarkupToAi && localMarkup?.unresolvedIssues?.length > 0) {
+      lastAudit.markupIssues = localMarkup.unresolvedIssues.map((u) => ({
+        quote: u.summary,
+        detail: u.detail,
+      }));
+      if (lastAudit.verdict === 'clean') {
+        lastAudit.verdict = 'issues';
+        lastAudit.summary = `剧情连续性良好，但检测到 ${localMarkup.unresolvedIssues.length} 处前端代码/标签残缺。`;
+      }
+    }
 
     if (lastAudit.verdict === 'clean') {
+      if (pass === 1 && localMarkup?.locallyFixed && totalRevisions === 0) {
+        const meta = {
+          revisedAt: new Date().toISOString(),
+          floorIndex: tail.index,
+          swipeId: tail.swipeId,
+          swipeCount: tail.swipeCount,
+          originalText: originalFirstDraft,
+          revisedText: localMarkup.repairedText,
+          hallucinations: [],
+          contradictions: [],
+          markupFixes: [...localMarkup.localFixes],
+          summary: `剧情连贯无幻觉；已本地自动补齐 ${localMarkup.localFixes.length} 处前端标签/代码残缺。`,
+        };
+        const committed = await commitSafe(localMarkup.repairedText, meta);
+        if (!committed) return { status: 'aborted_floor_changed', lastAudit, localMarkup };
+        return {
+          status: 'markup_fixed_locally',
+          passes: pass,
+          revisions: 1,
+          localMarkup,
+          lastAudit,
+          lastRevisionMeta: meta,
+        };
+      }
       return {
         status: totalRevisions > 0 ? 'revised_clean' : 'clean',
         passes: pass,
         revisions: totalRevisions,
+        localMarkup,
         lastAudit,
         lastRevisionMeta,
       };
     }
 
     if (cfg.mode === 'audit_only') {
+      if (pass === 1 && localMarkup?.locallyFixed) {
+        await commitSafe(localMarkup.repairedText, null);
+      }
       return {
         status: 'issues_reported',
         passes: pass,
         revisions: 0,
+        localMarkup,
         lastAudit,
       };
     }
@@ -835,6 +1157,7 @@ export async function runAutoReviewPipeline({
         status: 'request_regenerate_with_fix',
         passes: pass,
         revisions: 0,
+        localMarkup,
         lastAudit,
         suggestedFix: lastAudit.suggestedFix || lastAudit.summary,
       };
@@ -842,14 +1165,16 @@ export async function runAutoReviewPipeline({
 
     // Two-step strict mode: 'surgical_revise' (audit call + revise call => up to 3 total calls)
     const issueCount =
-      (lastAudit.hallucinations?.length || 0) + (lastAudit.contradictions?.length || 0);
+      (lastAudit.hallucinations?.length || 0) +
+      (lastAudit.contradictions?.length || 0) +
+      (lastAudit.markupIssues?.length || 0);
     onStageChange?.({
       stage: 'revising',
       pass,
       maxPasses,
       floorIndex: tail.index,
       issueCount,
-      message: `发现 ${issueCount || 1} 处疑似无中生有/矛盾，正在自动修订本章…`,
+      message: `发现 ${issueCount || 1} 处疑似幻觉/矛盾或代码残缺，正在自动修订本章…`,
     });
 
     const rev = await reviseReplyWithFindings({
@@ -857,15 +1182,17 @@ export async function runAutoReviewPipeline({
       ledger,
       ctx,
       auditReport: lastAudit,
+      overrideTargetText: passWorkingText,
+      markupCheck: passMarkupCheck,
     });
-    if (isCancelled?.()) return { status: 'cancelled', lastAudit };
+    if (isCancelled?.()) return { status: 'cancelled', lastAudit, localMarkup };
 
     // Final safety check before mutating chat: ensure user didn't edit or swipe away during revision!
     const latestChat = getChat();
     const latestBranch = buildActiveBranchState(latestChat, { excludeTailAssistant: false });
     const latestTail = latestBranch.floorMap.get(tail.index);
     if (!latestTail || latestTail.swipeId !== rev.swipeId || latestTail.hash !== rev.originalHash) {
-      return { status: 'aborted_floor_changed', lastAudit };
+      return { status: 'aborted_floor_changed', lastAudit, localMarkup };
     }
 
     await applyRevisedText({
@@ -875,6 +1202,10 @@ export async function runAutoReviewPipeline({
       revisedText: rev.revisedText,
     });
 
+    const markupFixes = [
+      ...(pass === 1 && localMarkup ? localMarkup.localFixes : []),
+      ...(lastAudit.markupIssues || []).map((m) => m.detail || m.quote).filter(Boolean),
+    ];
     totalRevisions += 1;
     lastRevisionMeta = {
       revisedAt: new Date().toISOString(),
@@ -885,6 +1216,7 @@ export async function runAutoReviewPipeline({
       revisedText: rev.revisedText,
       hallucinations: lastAudit.hallucinations || [],
       contradictions: lastAudit.contradictions || [],
+      markupFixes,
       summary: lastAudit.summary,
     };
     if (ledger) {
@@ -897,6 +1229,7 @@ export async function runAutoReviewPipeline({
         status: 'revised',
         passes: pass,
         revisions: totalRevisions,
+        localMarkup,
         lastAudit,
         lastRevisionMeta,
       };
@@ -907,6 +1240,7 @@ export async function runAutoReviewPipeline({
     status: totalRevisions > 0 ? 'revised' : 'clean',
     passes: maxPasses,
     revisions: totalRevisions,
+    localMarkup,
     lastAudit,
     lastRevisionMeta,
   };

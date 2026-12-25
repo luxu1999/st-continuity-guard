@@ -27,8 +27,10 @@ import {
   distillActiveBranchFacts,
   auditLatestReply,
   reviseReplyWithFindings,
+  repairMarkupOnlyWithAi,
   runAutoReviewPipeline,
 } from './src/auditor.js';
+import { inferExpectedMarkupProfile, inspectAndRepairMarkup } from './src/markupGuard.js';
 import { runContinuityDiagnostics } from './src/diagnostics.js';
 import { openContinuityInspectorModal } from './src/inspector.js';
 
@@ -283,7 +285,11 @@ class ContinuityGuardApp {
       this._skipNextAutoReviewOnce = false;
       return;
     }
-    if (!s.enabled || !s.autoReview?.enabled || !report?.allowed || !report?.chatId) return;
+    const autoReviewOn = Boolean(s.autoReview?.enabled);
+    const markupGuardOn = Boolean(s.markupGuard?.enabled);
+    if (!s.enabled || (!autoReviewOn && !markupGuardOn) || !report?.allowed || !report?.chatId) {
+      return;
+    }
     if (this._autoReviewInFlight) return;
 
     const visible = report.branchState?.visibleFloors || [];
@@ -295,11 +301,14 @@ class ContinuityGuardApp {
     if (this._reviewedFingerprints.has(initialKey)) return;
 
     const ctx = getContextSafe();
-    if (typeof ctx?.generateRaw !== 'function') return;
+    if (autoReviewOn && typeof ctx?.generateRaw !== 'function' && !markupGuardOn) return;
 
     const ledger = this.getOrCreateChatLedger(report.chatId);
+    const willInvokeAi = Boolean(autoReviewOn || s.markupGuard?.aiRepairWhenAutoReviewOff);
     const shouldMask = Boolean(
-      s.autoReview.maskDraftWhileReviewing && s.autoReview.mode !== 'audit_only',
+      autoReviewOn &&
+        s.autoReview.maskDraftWhileReviewing &&
+        s.autoReview.mode !== 'audit_only',
     );
     let maskCurrentlyVisible = shouldMask;
 
@@ -308,13 +317,15 @@ class ContinuityGuardApp {
     this._autoReviewChatId = report.chatId;
     const initialStageMsg =
       s.autoReview.mode === 'one_pass_revise'
-        ? '正在自动审校本章（无问题秒放行，有问题同一次直接出定稿）…'
-        : '正在自动复检本章连续性与幻觉…';
-    this._autoReviewStage = {
-      stage: 'auditing',
-      floorIndex: tail.index,
-      message: initialStageMsg,
-    };
+        ? '正在自动审校本章剧情与前端代码（无问题秒放行，有问题同一次出定稿）…'
+        : '正在自动复检本章连续性与前端排版…';
+    this._autoReviewStage = willInvokeAi
+      ? {
+          stage: 'auditing',
+          floorIndex: tail.index,
+          message: initialStageMsg,
+        }
+      : null;
     this.updateHeaderSummary();
 
     let triggerRegenWithFix = null;
@@ -323,12 +334,14 @@ class ContinuityGuardApp {
       if (shouldMask) {
         this.setDraftMask(tail.index, true);
       }
-      this.showDraftShield({
-        floorIndex: tail.index,
-        stage: 'auditing',
-        message: initialStageMsg,
-        masked: maskCurrentlyVisible,
-      });
+      if (autoReviewOn) {
+        this.showDraftShield({
+          floorIndex: tail.index,
+          stage: 'auditing',
+          message: initialStageMsg,
+          masked: maskCurrentlyVisible,
+        });
+      }
 
       const res = await runAutoReviewPipeline({
         settings: s,
@@ -368,21 +381,40 @@ class ContinuityGuardApp {
       this.saveSettings();
       this.syncInjection({ isRegenerating: false });
 
-      if (res.status === 'clean') {
-        notify('success', `✅ 第 #${tail.index} 楼自动审校通过，剧情连贯无幻觉。`);
+      if (res.status === 'clean' && autoReviewOn) {
+        notify('success', `✅ 第 #${tail.index} 楼自动审校通过，剧情连贯且排版完整。`);
+      } else if (res.status === 'markup_fixed_locally') {
+        const cnt = res.localMarkup?.localFixes?.length || 1;
+        notify(
+          'success',
+          `🧩 第 #${tail.index} 楼已本地自动补齐 ${cnt} 处前端标签/代码残缺（0 额外模型调用，面板可对比或还原）。`,
+        );
+      } else if (res.status === 'markup_fixed_ai') {
+        const cnt = res.lastRevisionMeta?.markupFixes?.length || 1;
+        notify(
+          'success',
+          `🧩 第 #${tail.index} 楼已自动补全 ${cnt} 处残缺前端代码并恢复排版（面板可对比或还原）。`,
+        );
+      } else if (res.status === 'markup_issues_reported') {
+        const cnt = res.localMarkup?.unresolvedIssues?.length || 1;
+        notify(
+          'warning',
+          `🧩 检测到第 #${tail.index} 楼有 ${cnt} 处前端代码/标签残缺，可打开面板点击「检查/修复本楼代码」。`,
+        );
       } else if (res.status === 'revised' || res.status === 'revised_clean') {
         const fixedCount =
           (res.lastRevisionMeta?.hallucinations?.length || 0) +
-          (res.lastRevisionMeta?.contradictions?.length || 0);
+          (res.lastRevisionMeta?.contradictions?.length || 0) +
+          (res.lastRevisionMeta?.markupFixes?.length || 0);
         const modeTag = res.mode === 'one_pass_revise' ? '审修合一·共2次调用' : '定点精修';
         notify(
           'success',
-          `✨ 第 #${tail.index} 楼发现 ${fixedCount || 1} 处疑似无中生有/矛盾，已自动修订为定稿（${modeTag}，面板可对比或还原初稿）。`,
+          `✨ 第 #${tail.index} 楼已自动修正 ${fixedCount || 1} 处幻觉/矛盾或排版代码残缺（${modeTag}，面板可对比或还原）。`,
         );
       } else if (res.status === 'issues_reported_revision_skipped') {
         notify(
           'warning',
-          `⚠️ 第 #${tail.index} 楼检测到疑似幻觉/矛盾，但本次未写回定稿（${res.reason || '已保留原稿'}），可在面板一键手动修订。`,
+          `⚠️ 第 #${tail.index} 楼检测到疑似幻觉/矛盾或代码残缺，但本次未写回定稿（${res.reason || '已保留原稿'}），可在面板一键手动修订。`,
         );
       } else if (res.status === 'issues_reported') {
         notify(
@@ -470,6 +502,84 @@ class ContinuityGuardApp {
       return rev;
     } catch (err) {
       notify('error', `定点修订失败：${err?.message || String(err)}`);
+      return null;
+    } finally {
+      this.busyRevise = false;
+      this.renderBody();
+    }
+  }
+
+  async handleManualMarkupRepair() {
+    if (this.busyRevise || this._autoReviewInFlight) return null;
+    const ctx = getContextSafe();
+    const chatId = ctx?.chatId ? String(ctx.chatId) : '';
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    if (!chatId || chat.length === 0) {
+      notify('warning', '请先打开包含 AI 回复的聊天记录。');
+      return null;
+    }
+    const report = this.syncInjection({ isRegenerating: false });
+    const visible = report.branchState?.visibleFloors || [];
+    const lastAiPos = [...visible].reverse().findIndex((f) => f.role === 'assistant');
+    if (lastAiPos < 0) {
+      notify('warning', '当前聊天没有可检查的 AI 回复楼层。');
+      return null;
+    }
+    const targetPos = visible.length - 1 - lastAiPos;
+    const targetFloor = visible[targetPos];
+    const priorFloors = visible.slice(0, targetPos);
+    const profile = inferExpectedMarkupProfile(priorFloors);
+    const check = inspectAndRepairMarkup(targetFloor.text, profile, { localAutoRepair: true });
+
+    if (!check.locallyFixed && check.unresolvedIssues.length === 0) {
+      notify('success', `✅ 第 #${targetFloor.index} 楼前端排版标签与代码完整无缺，无需修复。`);
+      return check;
+    }
+
+    const ledger = this.getOrCreateChatLedger(chatId);
+    this.busyRevise = true;
+    this.renderBody();
+    try {
+      let finalText = check.repairedText;
+      const fixes = [...check.localFixes];
+      if (check.unresolvedIssues.length > 0 && typeof ctx?.generateRaw === 'function') {
+        const aiFixed = await repairMarkupOnlyWithAi({ chat, ctx, markupCheck: check });
+        finalText = aiFixed.revisedText;
+        fixes.push(...check.unresolvedIssues.map((u) => `AI 补全：${u.summary}`));
+      }
+      if (finalText !== targetFloor.text) {
+        await this.applyRevisedTextToHost({
+          floorIndex: targetFloor.index,
+          swipeId: targetFloor.swipeId,
+          revisedText: finalText,
+        });
+        ledger.lastAutoRevision = {
+          revisedAt: new Date().toISOString(),
+          floorIndex: targetFloor.index,
+          swipeId: targetFloor.swipeId,
+          swipeCount: targetFloor.swipeCount,
+          originalText: targetFloor.text,
+          revisedText: finalText,
+          hallucinations: [],
+          contradictions: [],
+          markupFixes: fixes,
+          summary: `已修复 ${fixes.length} 处前端代码/预设标签残缺。`,
+        };
+        this.saveSettings();
+        const postReport = this.syncInjection({ isRegenerating: false });
+        const postFloor = postReport.branchState?.floorMap?.get(targetFloor.index);
+        if (postFloor) {
+          this.rememberReviewedKey(
+            `${chatId}:${postFloor.index}:${postFloor.swipeId}:${postFloor.hash}`,
+          );
+        }
+        notify('success', `🧩 第 #${targetFloor.index} 楼前端排版代码已修复（共 ${fixes.length} 处，可随时一键还原）。`);
+      } else {
+        notify('warning', `检测到 ${check.unresolvedIssues.length} 处残缺，但未能通过 AI 补全，已保留原稿。`);
+      }
+      return check;
+    } catch (err) {
+      notify('error', `修复前端代码失败：${err?.message || String(err)}`);
       return null;
     } finally {
       this.busyRevise = false;
@@ -750,6 +860,14 @@ class ContinuityGuardApp {
       if (res.verdict === 'clean') return `连续性良好：${res.summary}`;
       const rev = await this.handleManualSurgicalRevise();
       return rev ? `已自动定点修订第 #${rev.floorIndex} 楼` : '修订未完成';
+    });
+
+    reg('cg-markup', async () => {
+      const check = await this.handleManualMarkupRepair();
+      if (!check) return '未完成代码检查';
+      return check.locallyFixed || check.unresolvedIssues.length > 0
+        ? `已检查并处理前端代码/标签（本地修复 ${check.localFixes.length} 处，复杂残缺 ${check.unresolvedIssues.length} 处）`
+        : '前端代码与排版标签完整无缺';
     });
 
     reg('cg-pin', (_args, value) => {
@@ -1373,12 +1491,23 @@ class ContinuityGuardApp {
     const audit = ledger.lastAuditReport;
     const lastRev = ledger.lastAutoRevision;
     const ar = s.autoReview;
+    const mg = s.markupGuard;
+    const learnedProfile = inferExpectedMarkupProfile(r.branchState?.visibleFloors || []);
     const modeOpts = Object.entries(AUTO_REVIEW_MODE_LABELS)
       .map(
         ([k, label]) =>
           `<option value="${esc(k)}" ${ar.mode === k ? 'selected' : ''}>${esc(label)}</option>`,
       )
       .join('');
+
+    const learnedTagsDesc =
+      learnedProfile.expectedTags.length > 0 || learnedProfile.expectsHtmlFence || learnedProfile.expectsInlineHtml
+        ? [
+            ...learnedProfile.expectedTags.map((t) => `<${t}>`),
+            ...(learnedProfile.expectsHtmlFence ? ['```html```卡片'] : []),
+            ...(learnedProfile.expectsInlineHtml ? ['内嵌HTML/CSS'] : []),
+          ].join(' · ')
+        : '随对话自动学习中（当前仍会实时检测所有未闭合标签与 HTML 语法）';
 
     this.bodyEl.innerHTML = `
       <div class="st-cg-card">
@@ -1390,7 +1519,7 @@ class ContinuityGuardApp {
           <span class="st-cg-badge ${ar.enabled ? 'is-ok' : 'is-warn'}">${ar.enabled ? '全自动开启' : '已暂停'}</span>
         </div>
         <div class="st-cg-muted">
-          无需手动敲命令：每次 AI 写完新的一章后，自动对照前文正史与当前选定 Swipe 检查是否有无中生有或前后矛盾；<strong>没问题直接放行，发现问题则自动定点修正并替换成完美定稿</strong>（保留原稿文风与 <code>&lt;scene_time&gt;/&lt;now_plot&gt;/&lt;summary&gt;</code> 渲染标签，且随时可一键还原初稿）。
+          无需手动敲命令：每次 AI 写完新的一章后，自动对照前文正史与当前选定 Swipe 检查是否有无中生有、前后矛盾或排版残缺；<strong>默认「审修合一」封顶仅调用 2 次模型，无问题极速放行，发现问题同一次直接交付定稿</strong>（随时可一键还原初稿）。
         </div>
         <div class="st-cg-grid-3">
           <label class="st-cg-field" style="grid-column: span 2;">
@@ -1417,6 +1546,39 @@ class ContinuityGuardApp {
         </div>
       </div>
 
+      <div class="st-cg-card">
+        <div class="st-cg-card-head">
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-mg="enabled" ${mg.enabled ? 'checked' : ''} />
+            <strong>🧩 前端代码与预设标签完整性守护（0 新增模型调用）</strong>
+          </label>
+          <div class="st-cg-row">
+            <span class="st-cg-badge ${mg.enabled ? 'is-ok' : 'is-warn'}">${mg.enabled ? '已开启' : '已关闭'}</span>
+            <button type="button" class="st-cg-btn" data-run-markup ${this.busyRevise ? 'disabled' : ''}>
+              ${this.busyRevise ? '修复中…' : '🧩 检查/修复本楼代码'}
+            </button>
+          </div>
+        </div>
+        <div class="st-cg-muted">
+          自动学习当前聊天使用的预设标签与前端卡片骨架（不绑定特定预设）：漏闭合的 <code>&lt;now_plot&gt;</code> / <code>&lt;scene_time&gt;</code> / <code>&lt;summary&gt;</code> / <code>&lt;div&gt;</code> / <code>\`\`\`html</code> 先由本地 <strong>0 费用秒修</strong>；复杂残缺自动并入现有第 2 次「审修合一」顺手补齐，<strong>总调用次数依然封顶 2 次</strong>。
+        </div>
+        <div class="st-cg-line"><span class="st-cg-badge">当前聊天识别骨架</span> ${esc(learnedTagsDesc)}</div>
+        <div class="st-cg-grid-2">
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-mg="localAutoRepair" ${mg.localAutoRepair ? 'checked' : ''} />
+            <span>本地 0 费用秒修确定性残缺（漏闭合标签、缺时间 T、漏正文容器、漏代码块结尾）</span>
+          </label>
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-mg="escalateToAiReview" ${mg.escalateToAiReview ? 'checked' : ''} />
+            <span>复杂前端代码残缺并入现有第 2 次审修顺手补全（不增加额外调用）</span>
+          </label>
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-mg="aiRepairWhenAutoReviewOff" ${mg.aiRepairWhenAutoReviewOff ? 'checked' : ''} />
+            <span>当关闭 AI 剧情审校时，遇到本地修不了的残缺代码自动补 1 次 AI 修复</span>
+          </label>
+        </div>
+      </div>
+
       ${
         lastRev
           ? `
@@ -1426,13 +1588,18 @@ class ContinuityGuardApp {
             <button type="button" class="st-cg-btn" data-undo-rev>↩ 还原为修订前初稿</button>
           </div>
           <div class="st-cg-banner is-ok">
-            已自动消除 <strong>${lastRev.hallucinations?.length || 0}</strong> 处无中生有、<strong>${lastRev.contradictions?.length || 0}</strong> 处前后矛盾。${esc(lastRev.summary || '')}
+            已自动处理 <strong>${lastRev.hallucinations?.length || 0}</strong> 处无中生有、<strong>${lastRev.contradictions?.length || 0}</strong> 处前后矛盾、<strong>${lastRev.markupFixes?.length || 0}</strong> 处前端代码/标签残缺。${esc(lastRev.summary || '')}
           </div>
+          ${
+            lastRev.markupFixes?.length
+              ? `<div class="st-cg-muted"><strong>🧩 前端代码/标签修复明细：</strong>${esc(lastRev.markupFixes.join('；'))}</div>`
+              : ''
+          }
           <details class="st-cg-details">
             <summary>查看修订前初稿 vs 自动定稿对比</summary>
             <div class="st-cg-diff-grid">
               <div>
-                <div class="st-cg-field-label">修订前初稿（含幻觉/矛盾）</div>
+                <div class="st-cg-field-label">修订前初稿（含幻觉/矛盾或残缺代码）</div>
                 <pre class="st-cg-pre">${esc(lastRev.originalText)}</pre>
               </div>
               <div>
@@ -1467,7 +1634,7 @@ class ContinuityGuardApp {
             ? `<div class="st-cg-muted" style="margin-top:4px;">发送下一条对话后会自动生成首份审校报告，或点击右侧按钮立即手动体检当前最新回复。</div>`
             : `
           <div class="st-cg-banner ${audit.verdict === 'clean' ? 'is-ok' : 'is-warn'}">
-            <strong>${audit.verdict === 'clean' ? '✅ 连续性良好' : '⚠️ 检测到疑似无中生有 / 前后矛盾'}</strong>
+            <strong>${audit.verdict === 'clean' ? '✅ 连续性与排版良好' : '⚠️ 检测到疑似无中生有 / 前后矛盾 / 代码残缺'}</strong>
             · 目标：第 #${audit.targetFloorIndex} 楼（Swipe ${audit.targetSwipeId + 1}/${audit.targetSwipeCount}）
             <div style="margin-top:4px;">${esc(audit.summary)}</div>
           </div>
@@ -1489,6 +1656,17 @@ class ContinuityGuardApp {
                   .map(
                     (c) =>
                       `<div class="st-cg-audit-row"><div><strong>原文：</strong>「${esc(c.quote)}」</div><div class="st-cg-muted"><strong>冲突：</strong>${esc(c.conflictsWith)}</div></div>`,
+                  )
+                  .join('')
+              : ''
+          }
+          ${
+            audit.markupIssues?.length
+              ? `<div class="st-cg-subhead">🧩 前端代码/排版标签问题（${audit.markupIssues.length} 处）</div>` +
+                audit.markupIssues
+                  .map(
+                    (m) =>
+                      `<div class="st-cg-audit-row">${m.quote ? `<div><strong>片段：</strong>「${esc(m.quote)}」</div>` : ''}<div class="st-cg-muted"><strong>问题：</strong>${esc(m.detail)}</div></div>`,
                   )
                   .join('')
               : ''
@@ -1530,6 +1708,24 @@ class ContinuityGuardApp {
       s.autoReview.minCharsToAudit = Math.max(10, Math.min(500, Number(el.value) || 60));
     });
 
+    // Bind frontend markup guard settings controls
+    const bindMg = (key, fn) => {
+      const el = this.bodyEl.querySelector(`[data-mg="${key}"]`);
+      if (!el) return;
+      el.addEventListener('change', () => {
+        fn(el);
+        this.saveSettings();
+        if (key === 'enabled') this.renderBody();
+      });
+    };
+    bindMg('enabled', (el) => { s.markupGuard.enabled = el.checked; });
+    bindMg('localAutoRepair', (el) => { s.markupGuard.localAutoRepair = el.checked; });
+    bindMg('escalateToAiReview', (el) => { s.markupGuard.escalateToAiReview = el.checked; });
+    bindMg('aiRepairWhenAutoReviewOff', (el) => { s.markupGuard.aiRepairWhenAutoReviewOff = el.checked; });
+
+    this.bodyEl.querySelector('[data-run-markup]')?.addEventListener('click', () => {
+      void this.handleManualMarkupRepair();
+    });
     this.bodyEl.querySelector('[data-undo-rev]')?.addEventListener('click', () => {
       void this.handleUndoLastAutoRevision();
     });
