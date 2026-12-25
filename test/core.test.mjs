@@ -56,7 +56,18 @@ function makeChatWithTenSwipes(activeSwipeId) {
 
 test('10-swipe floor strictly remembers ONLY the currently selected swipe (e.g. 3/10) with zero leakage of other 9 swipes', () => {
   const settings = createDefaultSettings();
-  const chatOnSwipe3 = makeChatWithTenSwipes(2); // 0-based index 2 => Swipe 3/10
+  // User approved Swipe 3/10 on floor #2 and sent next message #3 -> floor #2 is now canon!
+  const chatOnSwipe3 = [
+    ...makeChatWithTenSwipes(2),
+    {
+      name: '魔王',
+      is_user: true,
+      is_system: false,
+      mes: '很好，接下来继续推进下一幕。',
+      swipes: ['很好，接下来继续推进下一幕。'],
+      swipe_id: 0,
+    },
+  ];
 
   const injectedSlots = new Map();
   const ctx = {
@@ -72,6 +83,7 @@ test('10-swipe floor strictly remembers ONLY the currently selected swipe (e.g. 
   const report = injector.sync(settings, ctx);
 
   assert.equal(report.allowed, true);
+  assert.equal(report.deferredTailFloorIndex, null);
   assert.equal(report.branchState.multiSwipeFloors.length, 1);
   assert.equal(report.branchState.multiSwipeFloors[0].swipeId, 2);
   assert.equal(report.branchState.multiSwipeFloors[0].swipeCount, 10);
@@ -134,7 +146,7 @@ test('switching Swipe from 10/10 -> 3/10 automatically quarantines stale AI fact
   assert.ok(recBack10.activeAi.some((f) => f.text.includes('信物10号')));
 });
 
-test('regenerating the tail AI floor excludes that tail floor from Continuity Ledger during generation', () => {
+test('regenerating the tail AI floor NEVER leaks rejected tail text even if host snapshots extensionPrompts BEFORE GENERATION_STARTED', () => {
   const settings = createDefaultSettings();
   const chat = makeChatWithTenSwipes(9); // tail #2 is Swipe 10/10 ("信物10号")
   const injected = new Map();
@@ -148,12 +160,36 @@ test('regenerating the tail AI floor excludes that tail floor from Continuity Le
   };
 
   const injector = new ContinuityInjector();
-  const regenReport = injector.sync(settings, ctx, { isRegenerating: true });
-  assert.equal(regenReport.branchState.excludedTailFloorIndex, 2);
+  // 1. At rest right after GENERATION_ENDED (BEFORE user clicks Regenerate):
+  const idleReport = injector.sync(settings, ctx, { isRegenerating: false });
+  assert.equal(idleReport.deferredTailFloorIndex, 2);
+  // UI/auto-review branchState STILL sees tail #2!
+  assert.equal(idleReport.branchState.visibleFloors.length, 3);
+  // Yet the injected prompt ledger ALREADY excludes #2 so clicking Regenerate NEVER leaks #2!
+  const idleLedger = injected.get('st_continuity_guard_ledger') || '';
+  assert.ok(idleLedger.includes('日落前不许离开大教堂'), 'Prior floor #1 must stay visible');
+  assert.ok(!idleLedger.includes('信物10号'), 'Unconfirmed tail floor #2 must NOT be in prompt slot at rest');
 
-  const ledgerText = injected.get('st_continuity_guard_ledger') || '';
-  assert.ok(ledgerText.includes('日落前不许离开大教堂'), 'Prior floor #1 must stay visible');
-  assert.ok(!ledgerText.includes('信物10号'), 'Rejected tail floor #2 must be excluded during regenerate');
+  // 2. Explicitly during Regenerate:
+  const regenReport = injector.sync(settings, ctx, { isRegenerating: true });
+  assert.equal(regenReport.promptBranchState.excludedTailFloorIndex, 2);
+  const regenLedger = injected.get('st_continuity_guard_ledger') || '';
+  assert.ok(regenLedger.includes('日落前不许离开大教堂'), 'Prior floor #1 must stay visible');
+  assert.ok(!regenLedger.includes('信物10号'), 'Rejected tail floor #2 must be excluded during regenerate');
+
+  // 3. Once user accepts Swipe 10/10 and sends next message #3 (`MESSAGE_SENT`):
+  chat.push({
+    name: '魔王',
+    is_user: true,
+    is_system: false,
+    mes: '不错，继续下一段。',
+    swipes: ['不错，继续下一段。'],
+    swipe_id: 0,
+  });
+  const nextTurnReport = injector.sync(settings, ctx, { isRegenerating: false });
+  assert.equal(nextTurnReport.deferredTailFloorIndex, null);
+  const nextTurnLedger = injected.get('st_continuity_guard_ledger') || '';
+  assert.ok(nextTurnLedger.includes('信物10号'), 'Accepted floor #2 Swipe 10/10 must immediately enter ledger on next user message');
 });
 
 test('AI distiller & reply hallucination auditor parse structured JSON cleanly and bind provenance', async () => {

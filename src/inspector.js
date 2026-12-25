@@ -20,6 +20,9 @@ export function buildInspectorPlainText(report) {
     `当前聊天：${report.chatId || '(未打开)'}`,
     `分支指纹：${report.branchState?.branchFingerprint || '-'}（可见 ${report.branchState?.visibleFloors?.length ?? 0} 楼，含 ${report.branchState?.multiSwipeFloors?.length ?? 0} 处多 Swipe）`,
     `生效状态：${report.allowed ? `生效中（${report.activeCount} 项，约 ${report.totalTokens} tokens）` : `未注入（${report.scopeReason}）`}`,
+    ...(typeof report.deferredTailFloorIndex === 'number'
+      ? [`重生成防串稿保护：当前最新 AI 楼层（#${report.deferredTailFloorIndex}）暂未写入注入账本，待发送下条消息后自动入账。`]
+      : []),
     '',
   ];
   for (const e of report.entries || []) {
@@ -86,8 +89,15 @@ export async function openContinuityInspectorModal(report) {
         </div>
       </div>
       ${
-        swipeBadges
-          ? `<div class="st-cg-modal-subbar"><span class="st-cg-muted">已锁定当前选定 Swipe：</span>${swipeBadges}</div>`
+        swipeBadges || typeof report.deferredTailFloorIndex === 'number'
+          ? `<div class="st-cg-modal-subbar">
+              ${swipeBadges ? `<span class="st-cg-muted">已锁定当前选定 Swipe：</span>${swipeBadges}` : ''}
+              ${
+                typeof report.deferredTailFloorIndex === 'number'
+                  ? `<span class="st-cg-badge is-ok">🛡️ 已暂缓注入最新AI楼 #${report.deferredTailFloorIndex}（防重生成串稿，发下条消息自动入账）</span>`
+                  : ''
+              }
+            </div>`
           : ''
       }
       <div class="st-cg-modal-body">${cardsHtml}</div>

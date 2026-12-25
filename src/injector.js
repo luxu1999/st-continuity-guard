@@ -171,17 +171,36 @@ export class ContinuityInjector {
           ? '当前暂无对话消息'
           : '生效中';
 
-    const excludeTailAssistant = Boolean(
-      opts.isRegenerating && settings.swipeGuard?.excludeTailOnRegenerate !== false,
-    );
-    const branchState = buildActiveBranchState(chat, { excludeTailAssistant });
+    const strictSwipe = settings.swipeGuard?.strictSwipeIsolation !== false;
+    // Full active branch (including tail AI floor) for UI panels, branch tracker, and auto-review.
+    const branchState = buildActiveBranchState(chat, { excludeTailAssistant: false });
     const ledger = (chatId && settings.chatLedgers?.[chatId]) || createEmptyChatLedger();
-    const reconciled = reconcileLedgerWithBranch(
-      ledger,
-      branchState,
-      settings.swipeGuard?.strictSwipeIsolation !== false,
-    );
+    const reconciled = reconcileLedgerWithBranch(ledger, branchState, strictSwipe);
     const localSnapshot = extractLocalContinuitySnapshot(branchState, settings.ledgerInjection);
+
+    // Critical Regenerate Protection (works even on hosts that snapshot extensionPrompts BEFORE
+    // emitting GENERATION_STARTED!):
+    // Whenever the physical tail of chat is a regenerable assistant floor (`chat.length >= 2`),
+    // defer adding that tail floor into the injected prompt ledger until the user sends their next
+    // message (at which point `MESSAGE_SENT` fires and promotes the chosen swipe into canon).
+    // That way clicking "Regenerate" NEVER leaks the rejected reply into the new generation!
+    const rawTail = chat.length >= 2 ? chat[chat.length - 1] : null;
+    const tailIsRegenerableAssistant = Boolean(
+      rawTail && !rawTail.is_user && !rawTail.is_system,
+    );
+    const deferTailForPrompt = Boolean(
+      settings.swipeGuard?.excludeTailOnRegenerate !== false &&
+        (opts.isRegenerating || (tailIsRegenerableAssistant && !opts.includeTailAssistant)),
+    );
+    const promptBranchState = deferTailForPrompt
+      ? buildActiveBranchState(chat, { excludeTailAssistant: true })
+      : branchState;
+    const promptReconciled = deferTailForPrompt
+      ? reconcileLedgerWithBranch(ledger, promptBranchState, strictSwipe)
+      : reconciled;
+    const promptLocalSnapshot = deferTailForPrompt
+      ? extractLocalContinuitySnapshot(promptBranchState, settings.ledgerInjection)
+      : localSnapshot;
 
     const substitute =
       typeof ctx?.substituteParams === 'function'
@@ -242,13 +261,14 @@ export class ContinuityInjector {
     entries.push(protoEntry);
     if (protoActive) desiredSlots.set(protoSlotKey, protoEntry);
 
-    // Slot 2: Swipe-Exact Active Branch Canon Ledger
+    // Slot 2: Swipe-Exact Active Branch Canon Ledger (strictly uses `promptBranchState` so
+    // an unconfirmed tail AI floor never leaks back into a Regenerate turn!)
     const ledgerSlotKey = `${SLOT_PREFIX}ledger`;
     const builtLedger = buildLedgerPromptText({
       settings,
-      branchState,
-      reconciled,
-      localSnapshot,
+      branchState: promptBranchState,
+      reconciled: promptReconciled,
+      localSnapshot: promptLocalSnapshot,
     });
     const ledgerActive = Boolean(
       allowed && settings.ledgerInjection?.enabled && builtLedger.text.trim().length > 0,
@@ -310,6 +330,8 @@ export class ContinuityInjector {
       scopeReason,
       hostSupportsInjection: Boolean(setter),
       branchState,
+      promptBranchState,
+      deferredTailFloorIndex: promptBranchState.excludedTailFloorIndex,
       reconciled,
       localSnapshot,
       entries,

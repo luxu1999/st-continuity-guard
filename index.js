@@ -670,9 +670,11 @@ class ContinuityGuardApp {
       }
       this._lastGenMode = typeof mode === 'string' ? mode : 'normal';
       const isRegen = mode === 'regenerate' || mode === 'swipe';
+      const isNormal = mode === 'normal';
       if (!isRegen) this._oneShotCorrection = '';
       this.syncInjection({
         isRegenerating: isRegen,
+        includeTailAssistant: isNormal,
         oneShotCorrection: isRegen ? this._oneShotCorrection : '',
       });
     });
@@ -1286,7 +1288,7 @@ class ContinuityGuardApp {
           <label class="st-cg-check-inline"><input type="checkbox" data-cfg="inc_time" ${s.ledgerInjection.includeLocalTimeline ? 'checked' : ''} /><span>包含最新时空与状态追踪</span></label>
           <label class="st-cg-check-inline"><input type="checkbox" data-cfg="inc_user" ${s.ledgerInjection.includeRecentUserDirectives ? 'checked' : ''} /><span>保护近期玩家言行（防隐藏用户正则）</span></label>
           <label class="st-cg-check-inline"><input type="checkbox" data-cfg="inc_sum" ${s.ledgerInjection.includeLocalSummaries ? 'checked' : ''} /><span>包含近期剧情脉络摘要</span></label>
-          <label class="st-cg-check-inline"><input type="checkbox" data-cfg="exclude_tail_regen" ${s.swipeGuard.excludeTailOnRegenerate ? 'checked' : ''} /><span>重生成时自动排除被重抽的那一楼</span></label>
+          <label class="st-cg-check-inline"><input type="checkbox" data-cfg="exclude_tail_regen" ${s.swipeGuard.excludeTailOnRegenerate ? 'checked' : ''} /><span>重生成保护：最新 AI 楼层待发出下条消息后再写入账本（防重生成串入旧稿）</span></label>
           <label class="st-cg-check-inline"><input type="checkbox" data-cfg="strict_swipe" ${s.swipeGuard.strictSwipeIsolation ? 'checked' : ''} /><span>严格 Swipe 隔离（切页立刻屏蔽旧页AI事实）</span></label>
         </div>
         <div class="st-cg-grid-3">
