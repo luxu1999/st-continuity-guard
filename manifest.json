@@ -6,7 +6,7 @@
   "js": "index.js",
   "css": "style.css",
   "author": "luxu1999",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "homePage": "https://github.com/luxu1999/st-continuity-guard",
   "auto_update": false
 }

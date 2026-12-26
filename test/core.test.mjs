@@ -187,7 +187,16 @@ test('regenerating the tail AI floor NEVER leaks rejected tail text even if host
   assert.ok(regenLedger.includes('日落前不许离开大教堂'), 'Prior floor #1 must stay visible');
   assert.ok(!regenLedger.includes('信物10号'), 'Rejected tail floor #2 must be excluded during regenerate');
 
-  // 3. Once user accepts Swipe 10/10 and sends next message #3 (`MESSAGE_SENT`):
+  // 3. During Continue (`includeTailAssistant: true`), tail #2 MUST be included so new floor #3 continues cleanly!
+  const continueReport = injector.sync(settings, ctx, {
+    isRegenerating: false,
+    includeTailAssistant: true,
+  });
+  assert.equal(continueReport.deferredTailFloorIndex, null);
+  const continueLedger = injected.get('st_continuity_guard_ledger') || '';
+  assert.ok(continueLedger.includes('信物10号'), 'Continue into new floor must include tail floor #2 in ledger');
+
+  // 4. Once user accepts Swipe 10/10 and sends next message #3 (`MESSAGE_SENT`):
   chat.push({
     name: '魔王',
     is_user: true,

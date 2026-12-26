@@ -1,5 +1,13 @@
 # 更新记录 / Changelog
 
+## [v1.4.1] - 2026-12-26
+
+### 🐛 修复 / Fixed
+- **彻底隔离代写（`Impersonate`）不触发剧情审校（`index.js`）**：新增监听 `IMPERSONATE_READY` 事件作为双重保险，即使旧版宿主同时广播 `GENERATION_ENDED` 也绝不会误把代写草稿当作 AI 楼层拉起审校或遮罩。
+- **适配「续写（`Continue`）新增下一楼层」逻辑（`index.js`）**：当以 `mode === 'continue'` 触发续写生成新楼层 `#N+1` 时，自动通过 `includeTailAssistant: true` 将上一楼 `#N` 纳入本轮前文事实账本，并在 `#N+1` 写完后照常执行完整的全自动审校与修正。
+
+---
+
 ## [v1.4.0] - 2026-12-26
 
 ### 🐛 修复 / Fixed

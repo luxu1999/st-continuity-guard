@@ -786,6 +786,7 @@ class ContinuityGuardApp {
 
     // Critical Swipe Hygiene: when regenerating the tail AI floor, exclude that tail floor
     // from the Continuity Ledger during THIS generation so the rejected swipe never leaks back!
+    // When continuing (`continue`) into a new floor below `#N`, INCLUDE `#N` so continuity flows seamlessly.
     es.on(ev.GENERATION_STARTED || 'generation_started', (mode) => {
       if (this._autoReviewInFlight) {
         this._autoReviewCancel = true;
@@ -793,13 +794,22 @@ class ContinuityGuardApp {
       }
       this._lastGenMode = typeof mode === 'string' ? mode : 'normal';
       const isRegen = mode === 'regenerate' || mode === 'swipe';
-      const isNormal = mode === 'normal';
+      const isContinueOrNormal = mode === 'normal' || mode === 'continue';
       if (!isRegen) this._oneShotCorrection = '';
       this.syncInjection({
         isRegenerating: isRegen,
-        includeTailAssistant: isNormal,
+        includeTailAssistant: isContinueOrNormal,
         oneShotCorrection: isRegen ? this._oneShotCorrection : '',
       });
+    });
+
+    // Impersonate drafts user text into composer input — NEVER trigger continuity auto-review!
+    es.on(ev.IMPERSONATE_READY || 'impersonate_ready', () => {
+      this._lastGenMode = 'impersonate';
+      if (this._autoReviewInFlight) {
+        this._autoReviewCancel = true;
+        this.clearDraftShield();
+      }
     });
 
     es.on(ev.GENERATION_STOPPED || 'generation_stopped', () => {
