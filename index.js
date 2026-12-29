@@ -17,6 +17,7 @@ import {
   POSITION_LABELS,
   ROLE_LABELS,
   FACT_CATEGORIES,
+  CONTEXT_PROFILES,
   DEFAULT_CONTINUITY_PROTOCOL,
   createEmptyChatLedger,
   normalizeChatLedger,
@@ -654,7 +655,12 @@ class ContinuityGuardApp {
     this.renderBody();
     try {
       const ledger = this.getOrCreateChatLedger(chatId);
-      const { facts, branchState } = await distillActiveBranchFacts({ chat, ledger, ctx });
+      const { facts, branchState } = await distillActiveBranchFacts({
+        chat,
+        ledger,
+        ctx,
+        settings: this.getSettings(),
+      });
       this.saveSettings();
       this.syncInjection();
       if (!silent) {
@@ -688,7 +694,12 @@ class ContinuityGuardApp {
     this.renderBody();
     try {
       const ledger = this.getOrCreateChatLedger(chatId);
-      const result = await auditLatestReply({ chat, ledger, ctx });
+      const result = await auditLatestReply({
+        chat,
+        ledger,
+        ctx,
+        settings: this.getSettings(),
+      });
       this.saveSettings();
       if (result.verdict === 'clean') {
         notify('success', `第 #${result.targetFloorIndex} 楼核查通过：${result.summary}`);
@@ -1439,6 +1450,23 @@ class ContinuityGuardApp {
 
       <div class="st-cg-card">
         <div class="st-cg-card-head">
+          <strong>🚀 上下文容量模式（按次中转站 / 大上下文推荐）</strong>
+        </div>
+        <div class="st-cg-muted" style="margin-bottom:8px;">
+          按次计费或 200K+ 大上下文中转站无需抠门省 Token；开启「充裕上下文全景模式」后，事实账本、逐楼时间轴与后台审校都会保留更长更完整的剧情原文，显著降低遗忘与误判。
+        </div>
+        <div class="st-cg-btn-row" style="gap:8px;flex-wrap:wrap;">
+          <button type="button" class="st-cg-btn ${s.contextProfile === 'high_fidelity' ? 'st-cg-btn-primary' : ''}" data-act="profile-high">
+            🚀 充裕上下文 · 按次全景（6000T / 近30楼时间轴 / 审校60楼×2400字）
+          </button>
+          <button type="button" class="st-cg-btn ${s.contextProfile === 'standard' ? 'st-cg-btn-primary' : ''}" data-act="profile-std">
+            💰 精简省流 · 按量节省（1600T / 近8楼时间轴 / 审校20楼×650字）
+          </button>
+        </div>
+      </div>
+
+      <div class="st-cg-card">
+        <div class="st-cg-card-head">
           <label class="st-cg-check-inline">
             <input type="checkbox" data-cfg="ledger_enabled" ${s.ledgerInjection.enabled ? 'checked' : ''} />
             <strong>📋 前文事实账本注入配置</strong>
@@ -1455,7 +1483,7 @@ class ContinuityGuardApp {
           </label>
           <label class="st-cg-field">
             <span class="st-cg-field-label">账本 Token 预算上限</span>
-            <input type="number" min="300" max="8000" step="100" class="st-cg-input" data-cfg="ledger_budget" value="${s.ledgerInjection.maxBudgetTokens}" />
+            <input type="number" min="300" max="12000" step="100" class="st-cg-input" data-cfg="ledger_budget" value="${s.ledgerInjection.maxBudgetTokens}" />
           </label>
         </div>
         <div class="st-cg-grid-2">
@@ -1470,11 +1498,11 @@ class ContinuityGuardApp {
         <div class="st-cg-grid-3">
           <label class="st-cg-field">
             <span class="st-cg-field-label">本地抽取最近摘要楼数</span>
-            <input type="number" min="1" max="30" class="st-cg-input" data-cfg="max_sum" value="${s.ledgerInjection.maxLocalSummaries}" />
+            <input type="number" min="1" max="60" class="st-cg-input" data-cfg="max_sum" value="${s.ledgerInjection.maxLocalSummaries}" />
           </label>
           <label class="st-cg-field">
             <span class="st-cg-field-label">保护最近玩家消息数</span>
-            <input type="number" min="1" max="20" class="st-cg-input" data-cfg="max_user" value="${s.ledgerInjection.maxRecentUserDirectives}" />
+            <input type="number" min="1" max="30" class="st-cg-input" data-cfg="max_user" value="${s.ledgerInjection.maxRecentUserDirectives}" />
           </label>
           <label class="st-cg-field">
             <span class="st-cg-field-label">每 N 楼自动 AI 整理（0=仅手动）</span>
@@ -1505,7 +1533,7 @@ class ContinuityGuardApp {
     bind('ledger_pos', (el) => { s.ledgerInjection.position = Number(el.value); });
     bind('ledger_depth', (el) => { s.ledgerInjection.depth = Math.max(0, Number(el.value) || 0); });
     bind('ledger_budget', (el) => {
-      s.ledgerInjection.maxBudgetTokens = Math.max(300, Math.min(8000, Number(el.value) || 1600));
+      s.ledgerInjection.maxBudgetTokens = Math.max(300, Math.min(12000, Number(el.value) || 6000));
     });
     bind('inc_pinned', (el) => { s.ledgerInjection.includePinnedFacts = el.checked; });
     bind('inc_ai', (el) => { s.ledgerInjection.includeAiFacts = el.checked; });
@@ -1515,14 +1543,29 @@ class ContinuityGuardApp {
     bind('exclude_tail_regen', (el) => { s.swipeGuard.excludeTailOnRegenerate = el.checked; });
     bind('strict_swipe', (el) => { s.swipeGuard.strictSwipeIsolation = el.checked; });
     bind('max_sum', (el) => {
-      s.ledgerInjection.maxLocalSummaries = Math.max(1, Math.min(30, Number(el.value) || 8));
+      s.ledgerInjection.maxLocalSummaries = Math.max(1, Math.min(60, Number(el.value) || 30));
     });
     bind('max_user', (el) => {
-      s.ledgerInjection.maxRecentUserDirectives = Math.max(1, Math.min(20, Number(el.value) || 6));
+      s.ledgerInjection.maxRecentUserDirectives = Math.max(1, Math.min(30, Number(el.value) || 15));
     });
     bind('auto_distill_n', (el) => {
       s.autoDistill.everyNFloors = Math.max(0, Math.min(100, Number(el.value) || 0));
     });
+
+    const applyProfile = (profileKey) => {
+      const prof = CONTEXT_PROFILES[profileKey];
+      if (!prof) return;
+      s.contextProfile = profileKey;
+      s.ledgerInjection.maxBudgetTokens = prof.maxBudgetTokens;
+      s.ledgerInjection.maxLocalSummaries = prof.maxLocalSummaries;
+      s.ledgerInjection.maxRecentUserDirectives = prof.maxRecentUserDirectives;
+      this.saveSettings();
+      this.syncInjection();
+      this.renderBody();
+      notify('success', `已切换为「${prof.label}」`);
+    };
+    this.bodyEl.querySelector('[data-act="profile-high"]')?.addEventListener('click', () => applyProfile('high_fidelity'));
+    this.bodyEl.querySelector('[data-act="profile-std"]')?.addEventListener('click', () => applyProfile('standard'));
 
     this.bodyEl.querySelector('[data-act="reset-proto"]')?.addEventListener('click', () => {
       s.protocol.content = DEFAULT_CONTINUITY_PROTOCOL;

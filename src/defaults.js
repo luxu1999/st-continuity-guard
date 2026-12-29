@@ -6,7 +6,43 @@
 
 export const SETTINGS_KEY = 'st_continuity_guard';
 export const SLOT_PREFIX = 'st_continuity_guard_';
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
+
+/**
+ * Context fidelity presets:
+ * - `high_fidelity` (default): ideal for per-call / large-context relays (200K–1M tokens) — keeps
+ *   generous floor timelines, full-chapter audit excerpts, and zero unnecessary truncation at 0 extra cost.
+ * - `standard`: compact token-saving limits for pay-per-token / small-context local models.
+ */
+export const CONTEXT_PROFILES = {
+  high_fidelity: {
+    label: '🚀 充裕上下文 · 按次全景模式（推荐）',
+    maxBudgetTokens: 6000,
+    maxLocalSummaries: 30,
+    maxRecentUserDirectives: 15,
+    auditMaxFloors: 60,
+    auditMaxCharsPerFloor: 2400,
+    distillMaxFloors: 60,
+    distillMaxCharsPerFloor: 2000,
+    targetMaxChars: 12000,
+  },
+  standard: {
+    label: '💰 精简省流 · 按量节省模式',
+    maxBudgetTokens: 1600,
+    maxLocalSummaries: 8,
+    maxRecentUserDirectives: 6,
+    auditMaxFloors: 20,
+    auditMaxCharsPerFloor: 650,
+    distillMaxFloors: 24,
+    distillMaxCharsPerFloor: 680,
+    targetMaxChars: 4000,
+  },
+};
+
+export function getContextProfileParams(settings) {
+  const key = settings?.contextProfile === 'standard' ? 'standard' : 'high_fidelity';
+  return CONTEXT_PROFILES[key];
+}
 
 export const PROMPT_POSITION = {
   NONE: -1,
@@ -161,9 +197,12 @@ export function normalizeChatLedger(raw) {
 }
 
 export function createDefaultSettings() {
+  const hi = CONTEXT_PROFILES.high_fidelity;
   return {
     schemaVersion: SCHEMA_VERSION,
     enabled: true,
+    /** 'high_fidelity' (per-call / large-context relays) | 'standard' (compact token-saving) */
+    contextProfile: 'high_fidelity',
     protocol: {
       enabled: true,
       content: DEFAULT_CONTINUITY_PROTOCOL,
@@ -181,9 +220,9 @@ export function createDefaultSettings() {
       includeRecentUserDirectives: true,
       includeAiFacts: true,
       includePinnedFacts: true,
-      maxLocalSummaries: 8,
-      maxRecentUserDirectives: 6,
-      maxBudgetTokens: 1600,
+      maxLocalSummaries: hi.maxLocalSummaries,
+      maxRecentUserDirectives: hi.maxRecentUserDirectives,
+      maxBudgetTokens: hi.maxBudgetTokens,
     },
     swipeGuard: {
       /** When regenerating the tail AI floor, automatically exclude that floor from the injected ledger so rejected text never leaks into the new swipe. */
@@ -238,13 +277,27 @@ export function normalizeSettings(raw) {
     }
   }
 
+  const prevVer = Number(raw.schemaVersion) || 1;
+  const contextProfile =
+    raw.contextProfile === 'standard' || raw.contextProfile === 'high_fidelity'
+      ? raw.contextProfile
+      : def.contextProfile;
+  const std = CONTEXT_PROFILES.standard;
+  const hi = CONTEXT_PROFILES.high_fidelity;
+  // Seamless v1..v3 -> v4 upgrade: if user still had the untouched legacy standard defaults,
+  // auto-upgrade them to the new high_fidelity caps so updating the plugin takes effect immediately.
+  const rawMaxSum = Number(raw.ledgerInjection?.maxLocalSummaries);
+  const rawMaxUser = Number(raw.ledgerInjection?.maxRecentUserDirectives);
+  const rawMaxBudget = Number(raw.ledgerInjection?.maxBudgetTokens);
+  const upgradeToHi = prevVer < 4 && contextProfile === 'high_fidelity';
+
   return {
     schemaVersion: SCHEMA_VERSION,
     enabled: raw.enabled !== false,
+    contextProfile,
     protocol: {
       enabled: raw.protocol?.enabled !== false,
       content: (() => {
-        const prevVer = Number(raw.schemaVersion) || 1;
         const c = typeof raw.protocol?.content === 'string' ? raw.protocol.content : '';
         // Seamless v1/v2 -> v3 upgrade: upgrade untouched built-in protocol to include Timeline + Anti-God-View rules
         if (prevVer < 3 && (!c.trim() || c.trim() === LEGACY_CONTINUITY_PROTOCOL_V1.trim())) {
@@ -279,18 +332,30 @@ export function normalizeSettings(raw) {
       includePinnedFacts: raw.ledgerInjection?.includePinnedFacts !== false,
       maxLocalSummaries: Math.max(
         1,
-        Math.min(30, Number(raw.ledgerInjection?.maxLocalSummaries) || def.ledgerInjection.maxLocalSummaries),
+        Math.min(
+          60,
+          upgradeToHi && (!rawMaxSum || rawMaxSum === std.maxLocalSummaries)
+            ? hi.maxLocalSummaries
+            : rawMaxSum || def.ledgerInjection.maxLocalSummaries,
+        ),
       ),
       maxRecentUserDirectives: Math.max(
         1,
         Math.min(
-          20,
-          Number(raw.ledgerInjection?.maxRecentUserDirectives) || def.ledgerInjection.maxRecentUserDirectives,
+          30,
+          upgradeToHi && (!rawMaxUser || rawMaxUser === std.maxRecentUserDirectives)
+            ? hi.maxRecentUserDirectives
+            : rawMaxUser || def.ledgerInjection.maxRecentUserDirectives,
         ),
       ),
       maxBudgetTokens: Math.max(
         300,
-        Math.min(8000, Number(raw.ledgerInjection?.maxBudgetTokens) || def.ledgerInjection.maxBudgetTokens),
+        Math.min(
+          12000,
+          upgradeToHi && (!rawMaxBudget || rawMaxBudget === std.maxBudgetTokens)
+            ? hi.maxBudgetTokens
+            : rawMaxBudget || def.ledgerInjection.maxBudgetTokens,
+        ),
       ),
     },
     swipeGuard: {

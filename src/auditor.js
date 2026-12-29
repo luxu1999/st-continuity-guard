@@ -5,7 +5,7 @@
  * and calls `ctx.generateRaw(...)` so API credentials stay 100% isolated inside the host backend.
  */
 
-import { FACT_CATEGORIES, estimateTokens } from './defaults.js';
+import { FACT_CATEGORIES, estimateTokens, getContextProfileParams } from './defaults.js';
 import { buildActiveBranchState, saveDistilledFactsToLedger } from './activeBranch.js';
 import {
   stripNonNarrativeMarkup,
@@ -81,7 +81,14 @@ function buildCompactTranscript(visibleFloors, maxFloors = 24, maxCharsPerFloor 
  * stamping each fact with its exact `(sourceFloor, sourceSwipeId, sourceHash)` provenance so
  * switching swipes later automatically isolates stale facts!
  */
-export async function distillActiveBranchFacts({ chat, ledger, ctx, maxFloors = 24 }) {
+export async function distillActiveBranchFacts({
+  chat,
+  ledger,
+  ctx,
+  settings = null,
+  maxFloors,
+  maxCharsPerFloor,
+}) {
   if (typeof ctx?.generateRaw !== 'function') {
     throw new Error('当前宿主未提供 generateRaw 接口，无法调用 AI 整理事实账本。');
   }
@@ -90,7 +97,10 @@ export async function distillActiveBranchFacts({ chat, ledger, ctx, maxFloors = 
     throw new Error('当前聊天没有可供整理的可见楼层。');
   }
 
-  const transcript = buildCompactTranscript(branchState.visibleFloors, maxFloors, 680);
+  const prof = getContextProfileParams(settings);
+  const effMaxFloors = Number(maxFloors) || prof.distillMaxFloors;
+  const effMaxChars = Number(maxCharsPerFloor) || prof.distillMaxCharsPerFloor;
+  const transcript = buildCompactTranscript(branchState.visibleFloors, effMaxFloors, effMaxChars);
   const existingPinned = (ledger?.pinnedFacts || [])
     .filter((f) => f.enabled !== false)
     .map((f) => `- ${f.text}`)
@@ -155,7 +165,14 @@ export async function distillActiveBranchFacts({ chat, ledger, ctx, maxFloors = 
  * Audits the latest AI reply against preceding active-branch history + pinned/AI facts
  * to catch confabulations (无中生有) and continuity contradictions (前后矛盾).
  */
-export async function auditLatestReply({ chat, ledger, ctx, maxHistoryFloors = 16 }) {
+export async function auditLatestReply({
+  chat,
+  ledger,
+  ctx,
+  settings = null,
+  maxHistoryFloors,
+  maxCharsPerFloor,
+}) {
   if (typeof ctx?.generateRaw !== 'function') {
     throw new Error('当前宿主未提供 generateRaw 接口，无法执行 AI 连续性核查。');
   }
@@ -183,7 +200,10 @@ export async function auditLatestReply({ chat, ledger, ctx, maxHistoryFloors = 1
     };
   }
 
-  const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 620);
+  const prof = getContextProfileParams(settings);
+  const effHistoryFloors = Number(maxHistoryFloors) || prof.auditMaxFloors;
+  const effCharsPerFloor = Number(maxCharsPerFloor) || prof.auditMaxCharsPerFloor;
+  const priorTranscript = buildCompactTranscript(priorFloors, effHistoryFloors, effCharsPerFloor);
   const targetClean = stripNonNarrativeMarkup(targetFloor.text);
   const pinnedText = (ledger?.pinnedFacts || [])
     .filter((f) => f.enabled !== false)
@@ -207,7 +227,7 @@ export async function auditLatestReply({ chat, ledger, ctx, maxHistoryFloors = 1
 ${priorTranscript}
 
 【待核查的最新回复（第 #${targetFloor.index} 楼 · Swipe ${targetFloor.swipeId + 1}/${targetFloor.swipeCount}）】
-${targetClean.slice(0, 3200)}
+${targetClean.slice(0, prof.targetMaxChars)}
 
 请严格返回如下 JSON：
 {
@@ -354,7 +374,9 @@ export async function reviseReplyWithFindings({
   ledger,
   ctx,
   auditReport,
-  maxHistoryFloors = 16,
+  settings = null,
+  maxHistoryFloors,
+  maxCharsPerFloor,
   overrideTargetText = null,
   markupCheck = null,
 }) {
@@ -370,7 +392,10 @@ export async function reviseReplyWithFindings({
     typeof overrideTargetText === 'string' ? overrideTargetText : targetFloor.text;
 
   const priorFloors = branchState.visibleFloors.filter((f) => f.index < targetFloor.index);
-  const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 580);
+  const prof = getContextProfileParams(settings);
+  const effHistoryFloors = Number(maxHistoryFloors) || prof.auditMaxFloors;
+  const effCharsPerFloor = Number(maxCharsPerFloor) || prof.auditMaxCharsPerFloor;
+  const priorTranscript = buildCompactTranscript(priorFloors, effHistoryFloors, effCharsPerFloor);
   const pinnedText = (ledger?.pinnedFacts || [])
     .filter((f) => f.enabled !== false)
     .map((f) => `- ${f.text}`)
@@ -681,7 +706,9 @@ export async function auditAndReviseOnePass({
   chat,
   ledger,
   ctx,
-  maxHistoryFloors = 16,
+  settings = null,
+  maxHistoryFloors,
+  maxCharsPerFloor,
   overrideTargetText = null,
   markupCheck = null,
 }) {
@@ -716,7 +743,10 @@ export async function auditAndReviseOnePass({
     return { auditReport: cleanReport, revision: null, revisionError: '' };
   }
 
-  const priorTranscript = buildCompactTranscript(priorFloors, maxHistoryFloors, 600);
+  const prof = getContextProfileParams(settings);
+  const effHistoryFloors = Number(maxHistoryFloors) || prof.auditMaxFloors;
+  const effCharsPerFloor = Number(maxCharsPerFloor) || prof.auditMaxCharsPerFloor;
+  const priorTranscript = buildCompactTranscript(priorFloors, effHistoryFloors, effCharsPerFloor);
   const pinnedText = (ledger?.pinnedFacts || [])
     .filter((f) => f.enabled !== false)
     .map((f) => `${f.category === 'secret' ? '- [🔒信息隔离·仅限知情者] ' : '- '}${f.text}`)
@@ -1068,6 +1098,7 @@ export async function runAutoReviewPipeline({
         chat: curChat,
         ledger,
         ctx,
+        settings,
         overrideTargetText: passWorkingText,
         markupCheck: passMarkupCheck,
       });
@@ -1181,7 +1212,7 @@ export async function runAutoReviewPipeline({
       continue;
     }
 
-    lastAudit = await auditLatestReply({ chat: curChat, ledger, ctx });
+    lastAudit = await auditLatestReply({ chat: curChat, ledger, ctx, settings });
     if (isCancelled?.()) return { status: 'cancelled', lastAudit, localMarkup };
 
     // Merge unresolved frontend markup defects into two-step audit report when escalation is active
@@ -1276,6 +1307,7 @@ export async function runAutoReviewPipeline({
       ledger,
       ctx,
       auditReport: lastAudit,
+      settings,
       overrideTargetText: passWorkingText,
       markupCheck: passMarkupCheck,
     });

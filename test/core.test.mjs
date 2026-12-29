@@ -789,3 +789,40 @@ test('one_pass_revise catches god-view info_leak (B/M knowing secret scene A) & 
   assert.equal(ledger.lastAutoRevision.infoLeaks.length, 1);
   assert.equal(ledger.lastAutoRevision.timelineErrors.length, 1);
 });
+
+test('high_fidelity contextProfile expands ledger/audit caps and upgrades v3 defaults seamlessly', async () => {
+  // 1. Fresh defaults use high_fidelity (6000T / 30 summaries / 15 user directives)
+  const fresh = createDefaultSettings();
+  assert.equal(fresh.contextProfile, 'high_fidelity');
+  assert.equal(fresh.ledgerInjection.maxBudgetTokens, 6000);
+  assert.equal(fresh.ledgerInjection.maxLocalSummaries, 30);
+  assert.equal(fresh.ledgerInjection.maxRecentUserDirectives, 15);
+
+  // 2. Seamless migration from legacy schemaVersion=3 untouched caps -> high_fidelity caps
+  const upgraded = normalizeSettings({
+    schemaVersion: 3,
+    ledgerInjection: {
+      maxBudgetTokens: 1600,
+      maxLocalSummaries: 8,
+      maxRecentUserDirectives: 6,
+    },
+  });
+  assert.equal(upgraded.contextProfile, 'high_fidelity');
+  assert.equal(upgraded.ledgerInjection.maxBudgetTokens, 6000);
+  assert.equal(upgraded.ledgerInjection.maxLocalSummaries, 30);
+  assert.equal(upgraded.ledgerInjection.maxRecentUserDirectives, 15);
+
+  // 3. Explicit standard profile preserves compact caps
+  const compact = normalizeSettings({
+    schemaVersion: 4,
+    contextProfile: 'standard',
+    ledgerInjection: {
+      maxBudgetTokens: 1600,
+      maxLocalSummaries: 8,
+      maxRecentUserDirectives: 6,
+    },
+  });
+  assert.equal(compact.contextProfile, 'standard');
+  assert.equal(compact.ledgerInjection.maxBudgetTokens, 1600);
+  assert.equal(compact.ledgerInjection.maxLocalSummaries, 8);
+});
