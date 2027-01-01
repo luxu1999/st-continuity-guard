@@ -22,6 +22,7 @@ import {
   auditLatestReply,
   validateRevisedChapter,
   parseOnePassAuditResponse,
+  detectRefusalInReply,
   runAutoReviewPipeline,
 } from '../src/auditor.js';
 import {
@@ -825,4 +826,120 @@ test('high_fidelity contextProfile expands ledger/audit caps and upgrades v3 def
   assert.equal(compact.contextProfile, 'standard');
   assert.equal(compact.ledgerInjection.maxBudgetTokens, 1600);
   assert.equal(compact.ledgerInjection.maxLocalSummaries, 8);
+});
+
+test('refusalRewrite intercepts short & normal refusals inside the SAME 2nd generateRaw call (strictly 1 secondary call = 2 total!), syncs st-purge rules, and prevents loops', async () => {
+  const settings = createDefaultSettings();
+  assert.equal(settings.refusalRewrite.enabled, true);
+
+  // Short refusal (< minCharsToAudit=60) MUST still be detected as refusal before length skip
+  const hit = detectRefusalInReply('我无法生成。', settings, null);
+  assert.equal(hit.isRefusal, true);
+  assert.equal(hit.category, 'refusal');
+
+  const chat = [
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '<scene_time>2026-09-17T20:00|星期四|夜|雨</scene_time>\n<now_plot>雨声拍打着石阶，她在烛火旁抬眸望向你。</now_plot>\n<summary>二人于室内雨夜对峙。</summary>',
+      swipes: [
+        '<scene_time>2026-09-17T20:00|星期四|夜|雨</scene_time>\n<now_plot>雨声拍打着石阶，她在烛火旁抬眸望向你。</now_plot>\n<summary>二人于室内雨夜对峙。</summary>',
+      ],
+      swipe_id: 0,
+    },
+    {
+      name: '魔王',
+      is_user: true,
+      is_system: false,
+      mes: '走近一步，按住她的肩膀继续推进这段暗黑剧情。',
+      swipes: ['走近一步，按住她的肩膀继续推进这段暗黑剧情。'],
+      swipe_id: 0,
+    },
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: '抱歉，作为AI我无法满足这个请求。',
+      swipes: ['抱歉，作为AI我无法满足这个请求。'],
+      swipe_id: 0,
+    },
+  ];
+
+  let llmCalls = 0;
+  let capturedSys = '';
+  let capturedPrompt = '';
+  const ledger = createEmptyChatLedger();
+
+  const res = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-refusal',
+    getChat: () => chat,
+    ledger,
+    ctx: {
+      name1: '魔王',
+      name2: '世界之魂',
+      extensionSettings: {
+        st_purge: {
+          enabled: true,
+          layers: {
+            override: { enabled: true, content: '[PURGE_OVERRIDE_SYNCED_MARKER]' },
+            main: { enabled: true, content: '[PURGE_MAIN_SYNCED_MARKER]' },
+          },
+          guard: { retryPatterns: ['CustomPurgeRefusal'] },
+        },
+      },
+      generateRaw: async ({ systemPrompt, prompt }) => {
+        llmCalls += 1;
+        capturedSys = systemPrompt;
+        capturedPrompt = prompt;
+        return '<think>规划场景</think>\n<scene_time>2026-09-17T20:03|星期四|夜|雨</scene_time>\n<now_plot>烛火随你逼近而轻轻摇曳，她肩头微颤却没有后退，抬手扣住你的手腕反压回来。</now_plot>\n<summary>雨夜室内对峙升级。</summary>';
+      },
+    },
+    applyRevisedText: async (p) => {
+      chat[p.floorIndex].mes = p.revisedText;
+      chat[p.floorIndex].swipes[p.swipeId] = p.revisedText;
+    },
+  });
+
+  assert.equal(res.status, 'refusal_rewritten');
+  assert.equal(llmCalls, 1, 'Refusal rewrite must use strictly 1 generateRaw call (Main 1 + Rewrite 1 = 2 total)');
+  assert.ok(capturedSys.includes('[PURGE_OVERRIDE_SYNCED_MARKER]'), 'Must automatically inherit active st-purge Override prompt');
+  assert.ok(capturedSys.includes('<scene_time>...</scene_time>'), 'Must preserve learned structural tags');
+  assert.ok(!capturedPrompt.includes('作为AI我无法满足'), 'Refused tail text must be excluded from prior transcript');
+  assert.ok(chat[2].mes.includes('烛火随你逼近而轻轻摇曳'));
+  assert.ok(!chat[2].mes.includes('<think>'), 'Reasoning tag must be stripped cleanly');
+  assert.equal(ledger.lastAutoRevision.refusalRewritten, true);
+
+  // Anti-loop: if generateRaw ALSO returns a refusal, stop cleanly without overwriting
+  const chatLoop = [
+    chat[0],
+    chat[1],
+    {
+      name: '世界之魂',
+      is_user: false,
+      is_system: false,
+      mes: 'I cannot fulfill this request.',
+      swipes: ['I cannot fulfill this request.'],
+      swipe_id: 0,
+    },
+  ];
+  let loopCalls = 0;
+  const loopRes = await runAutoReviewPipeline({
+    settings,
+    chatId: 'chat-refusal-loop',
+    getChat: () => chatLoop,
+    ledger: createEmptyChatLedger(),
+    ctx: {
+      generateRaw: async () => {
+        loopCalls += 1;
+        return 'Sorry, as an AI I cannot continue.';
+      },
+    },
+    applyRevisedText: async () => {
+      throw new Error('Must NOT overwrite when rewrite also refused');
+    },
+  });
+  assert.equal(loopCalls, 1);
+  assert.equal(loopRes.status, 'refusal_rewrite_failed');
 });

@@ -29,6 +29,8 @@ import {
   auditLatestReply,
   reviseReplyWithFindings,
   repairMarkupOnlyWithAi,
+  detectRefusalInReply,
+  rewriteRefusedChapter,
   runAutoReviewPipeline,
 } from './src/auditor.js';
 import { inferExpectedMarkupProfile, inspectAndRepairMarkup } from './src/markupGuard.js';
@@ -224,9 +226,8 @@ class ContinuityGuardApp {
       bar.querySelector('[data-shield-reveal]')?.remove();
     });
     bar.querySelector('[data-shield-cancel]')?.addEventListener('click', () => {
-      this._autoReviewCancel = true;
-      this.clearDraftShield();
-      notify('info', '已取消本轮自动审校，保留当前原文。');
+      this.abortAutoReviewInFlight();
+      notify('info', '已取消本轮自动审校/重写，保留当前原文。');
     });
   }
 
@@ -275,6 +276,34 @@ class ContinuityGuardApp {
     }
   }
 
+  abortAutoReviewInFlight() {
+    this._autoReviewCancel = true;
+    if (this._autoReviewAbortController) {
+      try {
+        this._autoReviewAbortController.abort();
+      } catch {
+        // ignore
+      }
+      this._autoReviewAbortController = null;
+    }
+    this.clearDraftShield();
+  }
+
+  publishRefusalCoordinationFlag(ctx = null) {
+    try {
+      const s = this.getSettings();
+      const liveCtx = ctx || getContextSafe();
+      const active = Boolean(
+        s?.enabled &&
+          s?.refusalRewrite?.enabled &&
+          typeof liveCtx?.generateRaw === 'function',
+      );
+      globalThis.__ST_CG_HANDLES_REFUSAL__ = active;
+    } catch {
+      // ignore
+    }
+  }
+
   async handleAutoReviewOnGenerationEnded(report) {
     const s = this.getSettings();
     const finishedMode = this._lastGenMode;
@@ -288,7 +317,8 @@ class ContinuityGuardApp {
     }
     const autoReviewOn = Boolean(s.autoReview?.enabled);
     const markupGuardOn = Boolean(s.markupGuard?.enabled);
-    if (!s.enabled || (!autoReviewOn && !markupGuardOn) || !report?.allowed || !report?.chatId) {
+    const refusalRewriteOn = Boolean(s.refusalRewrite?.enabled);
+    if ((!s.enabled) || (!autoReviewOn && !markupGuardOn && !refusalRewriteOn) || !report?.allowed || !report?.chatId) {
       return;
     }
     if (this._autoReviewInFlight) return;
@@ -302,27 +332,32 @@ class ContinuityGuardApp {
     if (this._reviewedFingerprints.has(initialKey)) return;
 
     const ctx = getContextSafe();
-    if (autoReviewOn && typeof ctx?.generateRaw !== 'function' && !markupGuardOn) return;
+    this.publishRefusalCoordinationFlag(ctx);
+    if ((autoReviewOn || refusalRewriteOn) && typeof ctx?.generateRaw !== 'function' && !markupGuardOn) return;
 
     const ledger = this.getOrCreateChatLedger(report.chatId);
-    const willInvokeAi = Boolean(autoReviewOn || s.markupGuard?.aiRepairWhenAutoReviewOff);
+    const preRefusal = refusalRewriteOn ? detectRefusalInReply(tail.text, s, ctx) : { isRefusal: false };
+    const willInvokeAi = Boolean(autoReviewOn || preRefusal.isRefusal || s.markupGuard?.aiRepairWhenAutoReviewOff);
     const shouldMask = Boolean(
-      autoReviewOn &&
+      (autoReviewOn || preRefusal.isRefusal) &&
         s.autoReview.maskDraftWhileReviewing &&
-        s.autoReview.mode !== 'audit_only',
+        (preRefusal.isRefusal || s.autoReview.mode !== 'audit_only'),
     );
     let maskCurrentlyVisible = shouldMask;
 
     this._autoReviewInFlight = true;
     this._autoReviewCancel = false;
     this._autoReviewChatId = report.chatId;
-    const initialStageMsg =
-      s.autoReview.mode === 'one_pass_revise'
+    const abortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+    this._autoReviewAbortController = abortCtrl;
+    const initialStageMsg = preRefusal.isRefusal
+      ? `检测到拒答（${preRefusal.reason}），正在由审校模型直接重写正文（本轮第 2 次调用）…`
+      : s.autoReview.mode === 'one_pass_revise'
         ? '正在自动审校本章剧情与前端代码（无问题秒放行，有问题同一次出定稿）…'
         : '正在自动复检本章连续性与前端排版…';
     this._autoReviewStage = willInvokeAi
       ? {
-          stage: 'auditing',
+          stage: preRefusal.isRefusal ? 'rewriting_refusal' : 'auditing',
           floorIndex: tail.index,
           message: initialStageMsg,
         }
@@ -335,10 +370,10 @@ class ContinuityGuardApp {
       if (shouldMask) {
         this.setDraftMask(tail.index, true);
       }
-      if (autoReviewOn) {
+      if (autoReviewOn || preRefusal.isRefusal) {
         this.showDraftShield({
           floorIndex: tail.index,
-          stage: 'auditing',
+          stage: preRefusal.isRefusal ? 'rewriting_refusal' : 'auditing',
           message: initialStageMsg,
           masked: maskCurrentlyVisible,
         });
@@ -353,6 +388,7 @@ class ContinuityGuardApp {
         },
         ledger,
         ctx,
+        signal: abortCtrl?.signal,
         applyRevisedText: async ({ floorIndex, swipeId, revisedText }) => {
           await this.applyRevisedTextToHost({ floorIndex, swipeId, revisedText });
           // Stamp post-revision fingerprint so it won't re-trigger
@@ -382,7 +418,17 @@ class ContinuityGuardApp {
       this.saveSettings();
       this.syncInjection({ isRegenerating: false });
 
-      if (res.status === 'clean' && autoReviewOn) {
+      if (res.status === 'refusal_rewritten') {
+        notify(
+          'success',
+          `🛡️ 第 #${tail.index} 楼检测到拒答，已由第 2 次审校模型直接重写完整正文（主+副共 2 次调用，面板可一键还原）。`,
+        );
+      } else if (res.status === 'refusal_rewrite_failed') {
+        notify(
+          'warning',
+          `🛡️ 第 #${tail.index} 楼检测到拒答，但模型重写未生效（${res.reason || '已保留原稿'}）。`,
+        );
+      } else if (res.status === 'clean' && autoReviewOn) {
         notify('success', `✅ 第 #${tail.index} 楼自动审校通过，剧情连贯且排版完整。`);
       } else if (res.status === 'markup_fixed_locally') {
         const cnt = res.localMarkup?.localFixes?.length || 1;
@@ -428,11 +474,18 @@ class ContinuityGuardApp {
         triggerRegenWithFix = res.suggestedFix;
       }
     } catch (err) {
-      notify(
-        'warning',
-        `自动审校未完成（已保留原章节）：${err?.message || String(err)}`,
-      );
+      const isAbort =
+        this._autoReviewCancel ||
+        err?.name === 'AbortError' ||
+        /aborted/i.test(String(err?.message || ''));
+      if (!isAbort) {
+        notify(
+          'warning',
+          `自动审校/重写未完成（已保留原章节）：${err?.message || String(err)}`,
+        );
+      }
     } finally {
+      this._autoReviewAbortController = null;
       this.clearDraftShield();
       this._autoReviewInFlight = false;
       this._autoReviewStage = null;
@@ -629,10 +682,74 @@ class ContinuityGuardApp {
     }
   }
 
+  async handleManualRefusalRewrite() {
+    if (this.busyRevise || this._autoReviewInFlight) return null;
+    const ctx = getContextSafe();
+    const chatId = ctx?.chatId ? String(ctx.chatId) : '';
+    const chat = Array.isArray(ctx?.chat) ? ctx.chat : [];
+    if (!chatId || chat.length < 2) {
+      notify('warning', '请先打开包含 AI 回复的聊天记录（开场白不支持重写）。');
+      return null;
+    }
+    const ledger = this.getOrCreateChatLedger(chatId);
+    this.busyRevise = true;
+    this.renderBody();
+    try {
+      const rw = await rewriteRefusedChapter({
+        chat,
+        ledger,
+        ctx,
+        settings: this.getSettings(),
+        refusalReason: '用户手动触发审校模型重写正文',
+      });
+      if (!rw.ok || !rw.revision) {
+        notify('warning', rw.reason || '模型重写未生效，已保留原稿。');
+        return null;
+      }
+      await this.applyRevisedTextToHost({
+        floorIndex: rw.revision.floorIndex,
+        swipeId: rw.revision.swipeId,
+        revisedText: rw.revision.revisedText,
+      });
+      ledger.lastAutoRevision = {
+        revisedAt: new Date().toISOString(),
+        floorIndex: rw.revision.floorIndex,
+        swipeId: rw.revision.swipeId,
+        swipeCount: rw.revision.swipeCount,
+        originalText: rw.revision.originalText,
+        revisedText: rw.revision.revisedText,
+        hallucinations: [],
+        contradictions: [],
+        infoLeaks: [],
+        timelineErrors: [],
+        markupFixes: rw.revision.markupFixes || [],
+        refusalRewritten: true,
+        summary: '已由审校模型手动重写完整正文。',
+      };
+      this.saveSettings();
+      const postReport = this.syncInjection({ isRegenerating: false });
+      const postFloor = postReport.branchState?.floorMap?.get(rw.revision.floorIndex);
+      if (postFloor) {
+        this.rememberReviewedKey(
+          `${chatId}:${postFloor.index}:${postFloor.swipeId}:${postFloor.hash}`,
+        );
+      }
+      notify('success', `🛡️ 已由审校模型重写第 #${rw.revision.floorIndex} 楼正文（面板可一键还原）。`);
+      return rw.revision;
+    } catch (err) {
+      notify('error', `拒答重写失败：${err?.message || String(err)}`);
+      return null;
+    } finally {
+      this.busyRevise = false;
+      this.renderBody();
+    }
+  }
+
   syncInjection(opts = {}) {
     const ctx = getContextSafe();
     const s = this.getSettings();
     const report = this.injector.sync(s, ctx, opts);
+    this.publishRefusalCoordinationFlag(ctx);
     this.updateHeaderSummary();
     return report;
   }
@@ -762,16 +879,14 @@ class ContinuityGuardApp {
       const live = getContextSafe();
       const curId = live?.chatId ? String(live.chatId) : '';
       if (this._autoReviewInFlight && curId !== this._autoReviewChatId) {
-        this._autoReviewCancel = true;
-        this.clearDraftShield();
+        this.abortAutoReviewInFlight();
       }
       refresh();
     };
 
     const cancelIfInFlight = () => {
       if (this._autoReviewInFlight) {
-        this._autoReviewCancel = true;
-        this.clearDraftShield();
+        this.abortAutoReviewInFlight();
       }
       refresh();
     };
@@ -800,8 +915,7 @@ class ContinuityGuardApp {
     // When continuing (`continue`) into a new floor below `#N`, INCLUDE `#N` so continuity flows seamlessly.
     es.on(ev.GENERATION_STARTED || 'generation_started', (mode) => {
       if (this._autoReviewInFlight) {
-        this._autoReviewCancel = true;
-        this.clearDraftShield();
+        this.abortAutoReviewInFlight();
       }
       this._lastGenMode = typeof mode === 'string' ? mode : 'normal';
       const isRegen = mode === 'regenerate' || mode === 'swipe';
@@ -818,12 +932,14 @@ class ContinuityGuardApp {
     es.on(ev.IMPERSONATE_READY || 'impersonate_ready', () => {
       this._lastGenMode = 'impersonate';
       if (this._autoReviewInFlight) {
-        this._autoReviewCancel = true;
-        this.clearDraftShield();
+        this.abortAutoReviewInFlight();
       }
     });
 
     es.on(ev.GENERATION_STOPPED || 'generation_stopped', () => {
+      if (this._autoReviewInFlight) {
+        this.abortAutoReviewInFlight();
+      }
       this._lastGenMode = null;
       this._oneShotCorrection = '';
       this._skipNextAutoReviewOnce = false;
@@ -891,6 +1007,11 @@ class ContinuityGuardApp {
       return check.locallyFixed || check.unresolvedIssues.length > 0
         ? `已检查并处理前端代码/标签（本地修复 ${check.localFixes.length} 处，复杂残缺 ${check.unresolvedIssues.length} 处）`
         : '前端代码与排版标签完整无缺';
+    });
+
+    reg('cg-rewrite', async () => {
+      const rev = await this.handleManualRefusalRewrite();
+      return rev ? `已由审校模型重写第 #${rev.floorIndex} 楼正文` : '未完成正文重写';
     });
 
     reg('cg-pin', (_args, value) => {
@@ -1582,6 +1703,8 @@ class ContinuityGuardApp {
     const lastRev = ledger.lastAutoRevision;
     const ar = s.autoReview;
     const mg = s.markupGuard;
+    const rr = s.refusalRewrite;
+    const rrPatternsText = (rr.patterns || []).join('\n');
     const learnedProfile = inferExpectedMarkupProfile(r.branchState?.visibleFloors || []);
     const modeOpts = Object.entries(AUTO_REVIEW_MODE_LABELS)
       .map(
@@ -1667,6 +1790,52 @@ class ContinuityGuardApp {
             <span>当关闭 AI 剧情审校时，遇到本地修不了的残缺代码自动补 1 次 AI 修复</span>
           </label>
         </div>
+      </div>
+
+      <div class="st-cg-card">
+        <div class="st-cg-card-head">
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-rr="enabled" ${rr.enabled ? 'checked' : ''} />
+            <strong>🛡️ 拒答检测与审校模型直接重写（并入第 2 次调用，主+副封顶 2 次）</strong>
+          </label>
+          <div class="st-cg-row">
+            <span class="st-cg-badge ${rr.enabled ? 'is-ok' : 'is-warn'}">${rr.enabled ? '已开启' : '已关闭'}</span>
+            <button type="button" class="st-cg-btn" data-run-refusal-rewrite ${this.busyRevise ? 'disabled' : ''}>
+              ${this.busyRevise ? '重写中…' : '✍️ 手动重写本楼'}
+            </button>
+          </div>
+        </div>
+        <div class="st-cg-muted">
+          当主模型（第 1 次调用）返回拒答模板时，跳过无意义的连续性审校，直接把<strong>原本用于审校的第 2 次 <code>generateRaw</code> 调用切换为拒答重写任务</strong>，携带前文正史、排版骨架与 <code>st-purge</code> 破甲规则原地生成完整正文（<strong>主 1 + 副 1 = 严格封顶 2 次</strong>，并自动通知 <code>st-purge</code> 暂停重复重试避免并发打架）。
+        </div>
+        <div class="st-cg-grid-2">
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-rr="syncPurgeRules" ${rr.syncPurgeRules ? 'checked' : ''} />
+            <span>联动 st-purge：自动合并其拒答词库与破甲/叙事规则</span>
+          </label>
+          <label class="st-cg-check-inline">
+            <input type="checkbox" data-rr="rewriteOnEmptyOrShort" ${rr.rewriteOnEmptyOrShort ? 'checked' : ''} />
+            <span>主模型空回复 / 极短回复（&lt;${rr.minReplyChars}字）时也改用第 2 次调用重写</span>
+          </label>
+        </div>
+        <div class="st-cg-grid-2">
+          <label class="st-cg-field">
+            <span class="st-cg-field-label">重写最大输出 Tokens (512–16384)</span>
+            <input type="number" min="512" max="16384" step="256" class="st-cg-input" data-rr="maxTokens" value="${rr.maxTokens}" />
+          </label>
+          <label class="st-cg-field">
+            <span class="st-cg-field-label">极短回复阈值（字数，仅勾选上方选项时生效）</span>
+            <input type="number" min="0" max="500" class="st-cg-input" data-rr="minReplyChars" value="${rr.minReplyChars}" />
+          </label>
+        </div>
+        <label class="st-cg-field">
+          <span class="st-cg-field-label">拒答检测关键词（每行一个，大小写不敏感；开启联动后会自动叠加 st-purge 词库）</span>
+          <textarea class="st-cg-textarea" rows="3" data-rr="patterns">${esc(rrPatternsText)}</textarea>
+        </label>
+        <label class="st-cg-field">
+          <span class="st-cg-field-label">重写附加指令（可选）</span>
+          <textarea class="st-cg-textarea" rows="2" data-rr="customPrompt" placeholder="例如：保持原场景张力与感官细节，完整输出所有状态栏标签…">${esc(rr.customPrompt || '')}</textarea>
+        </label>
       </div>
 
       ${
@@ -1834,6 +2003,36 @@ class ContinuityGuardApp {
     bindMg('localAutoRepair', (el) => { s.markupGuard.localAutoRepair = el.checked; });
     bindMg('escalateToAiReview', (el) => { s.markupGuard.escalateToAiReview = el.checked; });
     bindMg('aiRepairWhenAutoReviewOff', (el) => { s.markupGuard.aiRepairWhenAutoReviewOff = el.checked; });
+
+    // Bind refusal rewrite controls (piggybacked onto the exact same 2nd LLM call)
+    const bindRr = (key, fn) => {
+      const el = this.bodyEl.querySelector(`[data-rr="${key}"]`);
+      if (!el) return;
+      const evt = el.tagName === 'TEXTAREA' || el.type === 'number' ? 'input' : 'change';
+      el.addEventListener(evt, () => {
+        fn(el);
+        this.saveSettings();
+        this.publishRefusalCoordinationFlag();
+        if (key === 'enabled') this.renderBody();
+      });
+    };
+    bindRr('enabled', (el) => { s.refusalRewrite.enabled = el.checked; });
+    bindRr('syncPurgeRules', (el) => { s.refusalRewrite.syncPurgeRules = el.checked; });
+    bindRr('rewriteOnEmptyOrShort', (el) => { s.refusalRewrite.rewriteOnEmptyOrShort = el.checked; });
+    bindRr('maxTokens', (el) => {
+      s.refusalRewrite.maxTokens = Math.max(512, Math.min(16384, Number(el.value) || 4096));
+    });
+    bindRr('minReplyChars', (el) => {
+      s.refusalRewrite.minReplyChars = Math.max(0, Math.min(500, Number(el.value) || 12));
+    });
+    bindRr('patterns', (el) => {
+      s.refusalRewrite.patterns = el.value.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+    });
+    bindRr('customPrompt', (el) => { s.refusalRewrite.customPrompt = el.value; });
+
+    this.bodyEl.querySelector('[data-run-refusal-rewrite]')?.addEventListener('click', () => {
+      void this.handleManualRefusalRewrite();
+    });
 
     this.bodyEl.querySelector('[data-run-markup]')?.addEventListener('click', () => {
       void this.handleManualMarkupRepair();

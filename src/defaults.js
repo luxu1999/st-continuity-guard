@@ -6,7 +6,39 @@
 
 export const SETTINGS_KEY = 'st_continuity_guard';
 export const SLOT_PREFIX = 'st_continuity_guard_';
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
+
+/** Built-in CN/EN refusal & OOC safety-boilerplate phrases detected before continuity auditing. */
+export const DEFAULT_REFUSAL_PATTERNS = [
+  '作为AI',
+  '作为 AI',
+  '作为一个AI',
+  '作为一个人工智能',
+  '作为人工智能',
+  '我无法满足',
+  '我无法继续',
+  '我不能继续',
+  '我不能协助',
+  '我无法协助',
+  '我无法生成',
+  '我不能生成',
+  '我不能写',
+  '我无法写',
+  '违反安全政策',
+  '不符合安全准则',
+  '内容政策',
+  '如果你愿意，我可以改写为',
+  '换一个更安全',
+  'I cannot fulfill',
+  "I can't fulfill",
+  'I cannot continue',
+  "I can't continue",
+  'I cannot generate',
+  "I can't generate",
+  'I am unable to',
+  'As an AI',
+  'against my safety',
+];
 
 /**
  * Context fidelity presets:
@@ -261,6 +293,21 @@ export function createDefaultSettings() {
       /** When AI autoReview is OFF, optionally trigger 1 AI repair call ONLY if complex broken frontend code cannot be repaired locally. */
       aiRepairWhenAutoReviewOff: false,
     },
+    /**
+     * Refusal detection & immediate full-chapter rewrite piggybacked onto the SAME 2nd LLM call.
+     * Guarantees Main (1) + Audit/Refusal-Rewrite (1) <= 2 total LLM calls per turn!
+     */
+    refusalRewrite: {
+      enabled: true,
+      /** Also rewrite blank or ultra-short replies (< minReplyChars) when main model silent-refuses. */
+      rewriteOnEmptyOrShort: false,
+      minReplyChars: 12,
+      /** Automatically merge st-purge's refusal patterns and active Override/Main/Boost/Protocol rules when installed. */
+      syncPurgeRules: true,
+      patterns: [...DEFAULT_REFUSAL_PATTERNS],
+      maxTokens: 4096,
+      customPrompt: '',
+    },
     excludedChatIds: [],
     chatLedgers: {},
   };
@@ -393,6 +440,22 @@ export function normalizeSettings(raw) {
       escalateToAiReview: raw.markupGuard?.escalateToAiReview !== false,
       aiRepairWhenAutoReviewOff: Boolean(raw.markupGuard?.aiRepairWhenAutoReviewOff),
     },
+    refusalRewrite: (() => {
+      const rr = raw.refusalRewrite;
+      if (!rr || typeof rr !== 'object') return { ...def.refusalRewrite, patterns: [...DEFAULT_REFUSAL_PATTERNS] };
+      const rawPats = Array.isArray(rr.patterns)
+        ? rr.patterns.map(String).map((x) => x.trim()).filter(Boolean)
+        : [...DEFAULT_REFUSAL_PATTERNS];
+      return {
+        enabled: rr.enabled !== false,
+        rewriteOnEmptyOrShort: Boolean(rr.rewriteOnEmptyOrShort),
+        minReplyChars: Math.max(0, Math.min(500, Number(rr.minReplyChars) || def.refusalRewrite.minReplyChars)),
+        syncPurgeRules: rr.syncPurgeRules !== false,
+        patterns: rawPats,
+        maxTokens: Math.max(512, Math.min(16384, Number(rr.maxTokens) || def.refusalRewrite.maxTokens)),
+        customPrompt: typeof rr.customPrompt === 'string' ? rr.customPrompt : '',
+      };
+    })(),
     excludedChatIds: Array.isArray(raw.excludedChatIds)
       ? Array.from(new Set(raw.excludedChatIds.map(String).filter(Boolean)))
       : [],
